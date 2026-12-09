@@ -494,11 +494,14 @@ bool HermesDiscord::onSlash(const dpp::slashcommand_t& event) {
 }
 
 std::vector<dpp::slashcommand> HermesDiscord::slashCommands() const {
-    return {
+    // DM에서도 쓰도록 서버·봇 DM 컨텍스트를 모두 연다(DPP 기본은 DM 불가).
+    std::vector<dpp::slashcommand> commands{
         dpp::slashcommand("new", "Hermes와 새 대화를 시작합니다", cluster->me.id),
         dpp::slashcommand("stop", "진행 중인 Hermes 작업을 중지합니다", cluster->me.id),
         dpp::slashcommand("status", "Hermes 세션과 진행 상황을 봅니다", cluster->me.id),
     };
+    for (auto& command : commands) command.set_interaction_contexts({dpp::itc_guild, dpp::itc_bot_dm});
+    return commands;
 }
 
 }  // namespace bumbleBee
