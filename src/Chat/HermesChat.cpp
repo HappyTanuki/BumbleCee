@@ -171,14 +171,80 @@ TopicSplit extractTopicSplit(std::string_view output) {
     const std::string text = trim(output);
     const auto lineStart = text.rfind('\n');
     const std::string last = trim(lineStart == std::string::npos ? text : text.substr(lineStart + 1));
-    static const std::string OPEN = "[[새주제:";
-    if (last.rfind(OPEN, 0) != 0 || last.size() < OPEN.size() + 2 || last.compare(last.size() - 2, 2, "]]") != 0)
-        return {std::string(output), std::nullopt};
+    // 마지막 줄이 [[새주제: 제목]] 또는 [[이전주제: 번호]]인지 본다.
+    auto inner = [&](const std::string& open) -> std::optional<std::string> {
+        if (last.rfind(open, 0) != 0 || last.size() < open.size() + 2 || last.compare(last.size() - 2, 2, "]]") != 0)
+            return std::nullopt;
+        return trim(std::string_view(last).substr(open.size(), last.size() - open.size() - 2));
+    };
+    const auto topicTitle = inner("[[새주제:");
+    const auto resumeIndex = topicTitle ? std::optional<std::string>() : inner("[[이전주제:");
+    if (!topicTitle && !resumeIndex) return {std::string(output), std::nullopt};
     TopicSplit split;
     split.text = lineStart == std::string::npos ? "" : trim(text.substr(0, lineStart));
-    const std::string title = trim(last.substr(OPEN.size(), last.size() - OPEN.size() - 2));
-    if (!title.empty()) split.title = threadName(title);
+    if (topicTitle && !topicTitle->empty()) split.title = threadName(*topicTitle);
+    if (resumeIndex) {
+        try {
+            const int index = std::stoi(*resumeIndex);
+            if (index > 0) split.resume = index;
+        } catch (...) {
+        }
+    }
     return split;
+}
+
+namespace {
+// UTF-8 문자를 깨지 않고 maxBytes 이하로 자른다.
+std::string clampUtf8(std::string text, std::size_t maxBytes) {
+    if (text.size() <= maxBytes) return text;
+    std::size_t cut = maxBytes;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+    return text.substr(0, cut) + "…";
+}
+}  // namespace
+
+TopicSummary parseTopicSummary(std::string_view text) {
+    std::string body = trim(text);
+    TopicSummary result{"이전 주제", ""};
+    static const std::string PREFIX = "제목:";
+    if (body.rfind(PREFIX, 0) == 0) {
+        const auto end = body.find('\n');
+        const std::string title = trim(std::string_view(body).substr(
+            PREFIX.size(), end == std::string::npos ? std::string::npos : end - PREFIX.size()));
+        if (!title.empty()) result.title = threadName(title);
+        body = end == std::string::npos ? "" : trim(std::string_view(body).substr(end + 1));
+    }
+    result.summary = clampUtf8(body, 1500);
+    return result;
+}
+
+std::string topicSummaryPrompt() {
+    return "[BumbleBee 내부 요청] 주제가 바뀌어 지금까지의 대화를 보관한다. 마지막 질문은 빼고, 그 전까지 다룬 주제를 "
+           "나중에 이어갈 수 있게 압축 요약해라. 첫 줄은 `제목: <그 주제의 짧은 제목>`, 다음 줄부터 핵심 사실·결정·"
+           "미해결 사항을 600자 이내로 쓴다. 도구는 쓰지 않는다.";
+}
+
+std::string topicSeed(std::string_view question, std::string_view answer, const std::optional<TopicArchive>& resumed) {
+    std::string seed = "같은 DM 대화의 연속이다. 주제 전환 직전의 마지막 질문과 답:\nQ: " + clampUtf8(trim(question), 1500) +
+                       "\nA: " + clampUtf8(trim(answer), 1500);
+    if (resumed)
+        seed += "\n지금 주제는 이전에 보관했던 '" + resumed->title + "'로 돌아온 것이다. 그 주제의 압축 요약:\n" +
+                resumed->summary;
+    return seed;
+}
+
+std::string dmTopicInstructions(const std::vector<TopicArchive>& topics, std::string_view seed) {
+    std::string text;
+    if (!seed.empty()) text += "\n\n[이어받은 맥락]\n" + std::string(seed);
+    text += "\n\nDM 주제 관리: 새 주제면 답 마지막 줄에 `[[새주제: 제목]]`을 붙인다. 지금까지의 주제는 압축 보관되고 "
+            "다음 질문부터 새 세션으로 이어진다.";
+    if (topics.empty()) return text;
+    text += " 사용자가 아래 보관된 이전 주제로 돌아왔다고 판단되면 그 요약을 참고해 답하고, `[[새주제]]` 대신 답 마지막 "
+            "줄에 `[[이전주제: 번호]]`를 붙인다. 그러면 다음 질문부터 그 주제의 요약을 이어받은 새 세션으로 이어진다.\n"
+            "[보관된 이전 주제]";
+    for (std::size_t i = 0; i < topics.size(); ++i)
+        text += "\n[" + std::to_string(i + 1) + "] " + topics[i].title + ": " + topics[i].summary;
+    return text;
 }
 
 std::string sessionIdFor(std::uint64_t channelId, int generation) {
@@ -376,8 +442,47 @@ std::string SessionStore::rotate(std::uint64_t channelId) {
     const int generation = ++generations[channelId];
     lastActivity.erase(channelId);
     tips.erase(channelId);
+    seeds.erase(channelId);
     save();
     return sessionIdFor(channelId, generation);
+}
+
+constexpr std::size_t TOPIC_ARCHIVE_LIMIT = 5;
+
+void SessionStore::archiveTopic(std::uint64_t channelId, TopicArchive topic) {
+    std::lock_guard lock(mutex);
+    auto& list = archives[channelId];
+    list.insert(list.begin(), std::move(topic));
+    if (list.size() > TOPIC_ARCHIVE_LIMIT) list.resize(TOPIC_ARCHIVE_LIMIT);
+    save();
+}
+
+std::vector<TopicArchive> SessionStore::topics(std::uint64_t channelId) const {
+    std::lock_guard lock(mutex);
+    const auto it = archives.find(channelId);
+    return it == archives.end() ? std::vector<TopicArchive>{} : it->second;
+}
+
+std::optional<TopicArchive> SessionStore::takeTopic(std::uint64_t channelId, int index) {
+    std::lock_guard lock(mutex);
+    const auto it = archives.find(channelId);
+    if (it == archives.end() || index < 1 || static_cast<std::size_t>(index) > it->second.size()) return std::nullopt;
+    TopicArchive topic = it->second[index - 1];
+    it->second.erase(it->second.begin() + (index - 1));
+    save();
+    return topic;
+}
+
+void SessionStore::setSeed(std::uint64_t channelId, const std::string& seed) {
+    std::lock_guard lock(mutex);
+    seeds[channelId] = seed;
+    save();
+}
+
+std::string SessionStore::seed(std::uint64_t channelId) const {
+    std::lock_guard lock(mutex);
+    const auto it = seeds.find(channelId);
+    return it == seeds.end() ? std::string() : it->second;
 }
 
 void SessionStore::setTip(std::uint64_t channelId, const std::string& sessionId) {
@@ -423,6 +528,7 @@ std::optional<std::string> SessionStore::rotateIfIdle(std::uint64_t channelId, s
         tips.erase(tip);
     }
     ++generation;
+    seeds.erase(channelId);
     save();
     return previous;
 }
@@ -461,6 +567,29 @@ void SessionStore::load() {
     }
     readMap(json["generations"], generations);
     if (json.contains("lastActivity")) readMap(json["lastActivity"], lastActivity);
+    if (json.contains("seeds") && json["seeds"].is_object())
+        for (const auto& [key, value] : json["seeds"].items()) {
+            if (!value.is_string()) continue;
+            try {
+                seeds[std::stoull(key)] = value.get<std::string>();
+            } catch (...) {
+            }
+        }
+    if (json.contains("topics") && json["topics"].is_object())
+        for (const auto& [key, list] : json["topics"].items()) {
+            if (!list.is_array()) continue;
+            std::uint64_t channel = 0;
+            try {
+                channel = std::stoull(key);
+            } catch (...) {
+                continue;
+            }
+            for (const auto& item : list)
+                if (item.is_object())
+                    archives[channel].push_back({item.value("title", std::string()), item.value("summary", std::string()),
+                                                 item.value("sessionId", std::string()),
+                                                 item.value("at", std::int64_t{0})});
+        }
     if (json.contains("tips") && json["tips"].is_object())
         for (const auto& [key, value] : json["tips"].items()) {
             if (!value.is_string()) continue;
@@ -482,6 +611,16 @@ void SessionStore::save() const {
         json["generations"][std::to_string(channel)] = generation;
     for (const auto& [channel, at] : lastActivity)
         json["lastActivity"][std::to_string(channel)] = at;
+    json["seeds"] = nlohmann::json::object();
+    for (const auto& [channel, seed] : seeds)
+        json["seeds"][std::to_string(channel)] = seed;
+    json["topics"] = nlohmann::json::object();
+    for (const auto& [channel, list] : archives) {
+        auto& out = json["topics"][std::to_string(channel)] = nlohmann::json::array();
+        for (const auto& topic : list)
+            out.push_back({{"title", topic.title}, {"summary", topic.summary}, {"sessionId", topic.sessionId},
+                           {"at", topic.at}});
+    }
     json["tips"] = nlohmann::json::object();
     for (const auto& [channel, tip] : tips)
         json["tips"][std::to_string(channel)] = tip;
