@@ -259,11 +259,74 @@ int sessionStoreTests() {
     std::filesystem::remove(path);
     return 0;
 }
+
+int threadNameTests() {
+    using hc::threadName;
+    if (threadName("  오늘 날씨 어때?  ") != "오늘 날씨 어때?") return fail(100, "thread name not trimmed");
+    // 첫 줄만 쓴다.
+    if (threadName("첫 줄 질문\n둘째 줄 설명") != "첫 줄 질문") return fail(101, "thread name not first line");
+    // 비면 기본 이름
+    if (threadName("   \n  ") != "Hermes 대화") return fail(102, "empty thread name fallback");
+    // 100 UTF-16 code unit 이하, UTF-8 문자를 깨지 않는다.
+    std::string korean;
+    for (int i = 0; i < 300; ++i) korean += "가";
+    const std::string cut = threadName(korean);
+    if (discordLength(cut) > 100 || cut.empty()) return fail(103, "thread name exceeds limit");
+    if (korean.rfind(cut.substr(0, cut.size() - std::string("…").size()), 0) != 0) return fail(104, "thread name broke text");
+    if (!contains(cut, "…")) return fail(105, "truncated thread name lacks ellipsis");
+    return 0;
+}
+
+int idleSessionTests() {
+    const auto path = std::filesystem::temp_directory_path() / "hermeschat-idle.json";
+    std::filesystem::remove(path);
+    constexpr std::int64_t T0 = 1'800'000'000, IDLE = 300;
+    {
+        hc::SessionStore store(path.string());
+        // 활동 기록이 없는 채널은 교체하지 않는다(스레드·서버 채널).
+        if (store.rotateIfIdle(42, T0 + 10'000, IDLE)) return fail(110, "untouched channel rotated");
+        store.touch(42, T0);
+        if (!store.idleChannels(T0 + IDLE - 1, IDLE).empty()) return fail(111, "idle too early");
+        if (store.rotateIfIdle(42, T0 + IDLE - 1, IDLE)) return fail(112, "rotated before idle");
+        if (store.idleChannels(T0 + IDLE, IDLE) != std::vector<std::uint64_t>{42}) return fail(113, "idle channel missing");
+        // 새 활동은 유휴 시계를 다시 시작한다.
+        store.touch(42, T0 + 200);
+        if (store.rotateIfIdle(42, T0 + IDLE, IDLE)) return fail(114, "touch did not reset idle clock");
+        const auto previous = store.rotateIfIdle(42, T0 + 200 + IDLE, IDLE);
+        if (!previous || *previous != "bumblebee-42-0") return fail(115, "idle rotate did not return previous session");
+        if (store.sessionId(42) != "bumblebee-42-1") return fail(116, "idle rotate did not advance generation");
+        // 교체 뒤에는 다시 활동할 때까지 대상이 아니다.
+        if (!store.idleChannels(T0 + 100'000, IDLE).empty()) return fail(117, "rotated channel still idle");
+        if (store.rotateIfIdle(42, T0 + 100'000, IDLE)) return fail(118, "rotated twice without activity");
+        // /new 도 활동 기록을 지운다.
+        store.touch(7, T0);
+        store.rotate(7);
+        if (!store.idleChannels(T0 + 100'000, IDLE).empty()) return fail(119, "manual rotate kept idle record");
+        store.touch(9, T0);
+        store.addThread(555);
+    }
+    // 재시작 후에도 활동 기록·스레드·세대가 유지된다.
+    {
+        hc::SessionStore reloaded(path.string());
+        if (reloaded.sessionId(42) != "bumblebee-42-1") return fail(120, "generation lost with new format");
+        if (reloaded.idleChannels(T0 + IDLE, IDLE) != std::vector<std::uint64_t>{9}) return fail(121, "activity not persisted");
+        if (!reloaded.isThread(555) || reloaded.isThread(556)) return fail(122, "thread not persisted");
+    }
+    // 이전 형식(채널 → 세대 숫자)도 읽는다.
+    { std::ofstream legacy(path); legacy << R"({"42": 3})"; }
+    {
+        hc::SessionStore legacy(path.string());
+        if (legacy.sessionId(42) != "bumblebee-42-3") return fail(123, "legacy format not loaded");
+    }
+    std::filesystem::remove(path);
+    return 0;
+}
 }
 
 int main() {
     for (int (*test)() : {extractPromptTests, splitMessageTests, composePromptTests, runBodyTests, parseSseTests,
-                          progressTests, buttonIdTests, requestTests, streamEventsTests, sessionStoreTests}) {
+                          progressTests, buttonIdTests, requestTests, streamEventsTests, sessionStoreTests,
+                          threadNameTests, idleSessionTests}) {
         if (const int r = test(); r != 0) return r;
     }
     return 0;

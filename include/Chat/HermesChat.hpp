@@ -37,6 +37,9 @@ std::string buildRunBody(std::string_view input, std::string_view sessionId, std
 /// @brief 채널과 세대 번호로 Hermes session_id를 만든다. `/new`는 세대를 올린다.
 std::string sessionIdFor(std::uint64_t channelId, int generation);
 
+/// @brief 서버 채널 질문으로 여는 스레드 이름. 질문 첫 줄을 Discord 한도(100, UTF-16 code unit)로 자르고, 비면 기본 이름을 쓴다.
+std::string threadName(std::string_view prompt);
+
 /// @brief `/v1/runs/{id}/events` SSE 이벤트 하나
 struct RunEvent {
     std::string type;         ///< tool.started, tool.completed, approval.request, clarify.request, run.completed ...
@@ -109,8 +112,19 @@ class SessionStore {
 public:
     explicit SessionStore(std::string path);
     std::string sessionId(std::uint64_t channelId);
-    /// @brief 세대를 올려 새 세션 ID를 돌려준다.
+    /// @brief 세대를 올려 새 세션 ID를 돌려준다. 유휴 활동 기록도 지운다.
     std::string rotate(std::uint64_t channelId);
+
+    /// @brief 대화 활동 시각(epoch 초)을 기록한다. 기록된 채널만 유휴 교체 대상이 된다.
+    void touch(std::uint64_t channelId, std::int64_t now);
+    /// @brief 마지막 활동 뒤 idleSeconds 이상 지난 채널 목록
+    std::vector<std::uint64_t> idleChannels(std::int64_t now, std::int64_t idleSeconds) const;
+    /// @brief 유휴 상태면 세대를 올리고 이전 session_id를 돌려준다. 아니면 nullopt.
+    std::optional<std::string> rotateIfIdle(std::uint64_t channelId, std::int64_t now, std::int64_t idleSeconds);
+
+    /// @brief 봇이 연 대화 스레드를 기록한다. 이 스레드에서는 멘션 없이 대화한다.
+    void addThread(std::uint64_t threadId);
+    bool isThread(std::uint64_t threadId) const;
 
 private:
     void load();
@@ -118,6 +132,8 @@ private:
 
     std::string path;
     std::unordered_map<std::uint64_t, int> generations;
+    std::unordered_map<std::uint64_t, std::int64_t> lastActivity;  ///< 채널 → 마지막 활동(epoch 초)
+    std::vector<std::uint64_t> threads;                             ///< 봇이 연 대화 스레드
     mutable std::mutex mutex;
 };
 
