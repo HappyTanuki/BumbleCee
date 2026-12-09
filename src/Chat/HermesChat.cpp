@@ -218,10 +218,19 @@ TopicSummary parseTopicSummary(std::string_view text) {
     return result;
 }
 
-std::string topicSummaryPrompt() {
-    return "[BumbleBee 내부 요청] 주제가 바뀌어 지금까지의 대화를 보관한다. 마지막 질문은 빼고, 그 전까지 다룬 주제를 "
-           "나중에 이어갈 수 있게 압축 요약해라. 첫 줄은 `제목: <그 주제의 짧은 제목>`, 다음 줄부터 핵심 사실·결정·"
+std::string topicSummaryPrompt(bool excludeLast) {
+    const std::string scope = excludeLast ? "주제가 바뀌어 지금까지의 대화를 보관한다. 마지막 질문은 빼고, 그 전까지 다룬 주제를"
+                                          : "대화가 쉬어 이 세션을 닫고 보관한다. 이 세션에서 다룬 내용 전체를";
+    return "[BumbleBee 내부 요청] " + scope +
+           " 나중에 이어갈 수 있게 압축 요약해라. 첫 줄은 `제목: <그 주제의 짧은 제목>`, 다음 줄부터 핵심 사실·결정·"
            "미해결 사항을 600자 이내로 쓴다. 도구는 쓰지 않는다.";
+}
+
+std::string idleSeed(const TopicArchive& previous) {
+    return "직전 DM 세션(" + previous.sessionId + ")은 대화가 쉬어 닫혔다. 그 세션의 압축 요약 — '" + previous.title +
+           "':\n" + previous.summary +
+           "\n요약에 없는 세부가 필요하면 session_search 도구에 session_id=\"" + previous.sessionId +
+           "\"를 주어 원본을 읽는다.";
 }
 
 std::string topicSeed(std::string_view question, std::string_view answer, const std::optional<TopicArchive>& resumed) {
@@ -229,7 +238,8 @@ std::string topicSeed(std::string_view question, std::string_view answer, const 
                        "\nA: " + clampUtf8(trim(answer), 1500);
     if (resumed)
         seed += "\n지금 주제는 이전에 보관했던 '" + resumed->title + "'로 돌아온 것이다. 그 주제의 압축 요약:\n" +
-                resumed->summary;
+                resumed->summary + "\n세부가 필요하면 session_search 도구에 session_id=\"" + resumed->sessionId +
+                "\"를 주어 원본을 읽는다.";
     return seed;
 }
 
@@ -239,11 +249,13 @@ std::string dmTopicInstructions(const std::vector<TopicArchive>& topics, std::st
     text += "\n\nDM 주제 관리: 새 주제면 답 마지막 줄에 `[[새주제: 제목]]`을 붙인다. 지금까지의 주제는 압축 보관되고 "
             "다음 질문부터 새 세션으로 이어진다.";
     if (topics.empty()) return text;
-    text += " 사용자가 아래 보관된 이전 주제로 돌아왔다고 판단되면 그 요약을 참고해 답하고, `[[새주제]]` 대신 답 마지막 "
+    text += " 보관된 주제의 원본 대화는 session_search 도구에 괄호 속 session_id를 주어 읽을 수 있다(요약으로 부족할 때만)."
+            " 사용자가 아래 보관된 이전 주제로 돌아왔다고 판단되면 그 요약을 참고해 답하고, `[[새주제]]` 대신 답 마지막 "
             "줄에 `[[이전주제: 번호]]`를 붙인다. 그러면 다음 질문부터 그 주제의 요약을 이어받은 새 세션으로 이어진다.\n"
             "[보관된 이전 주제]";
     for (std::size_t i = 0; i < topics.size(); ++i)
-        text += "\n[" + std::to_string(i + 1) + "] " + topics[i].title + ": " + topics[i].summary;
+        text += "\n[" + std::to_string(i + 1) + "] " + topics[i].title + " (원본 " + topics[i].sessionId + "): " +
+                topics[i].summary;
     return text;
 }
 
