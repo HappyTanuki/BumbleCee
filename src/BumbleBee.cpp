@@ -70,17 +70,25 @@ void BumbleBee::on_message_create(const dpp::message_create_t &event) {
         if (role && role->is_managed() && role->bot_id == cluster->me.id)
             botRoleIds.push_back(roleId);
     }
-    auto prompt = hermesChat::extractPrompt(msg.content, cluster->me.id, isDirectMessage, botRoleIds);
+    // 봇이 연 대화 스레드에서는 DM처럼 멘션 없이 대화한다.
+    const bool isBotThread = !isDirectMessage && hermes->isBotThread(msg.channel_id);
+    const bool unaddressedOk = isDirectMessage || isBotThread;
+    auto prompt = hermesChat::extractPrompt(msg.content, cluster->me.id, unaddressedOk, botRoleIds);
     // 첨부만 보낸 경우: 봇을 부른 메시지라면 기본 질문을 붙인다.
     if (!prompt && !msg.attachments.empty())
-        prompt = hermesChat::extractPrompt(msg.content + " 첨부 파일을 확인해 줘", cluster->me.id, isDirectMessage, botRoleIds);
+        prompt = hermesChat::extractPrompt(msg.content + " 첨부 파일을 확인해 줘", cluster->me.id, unaddressedOk, botRoleIds);
     if (!prompt)
         return skip(std::string("not addressed, me=") + cluster->me.id.str());
 
     std::vector<hermesChat::Attachment> attachments;
     for (const auto& file : msg.attachments)
         attachments.push_back({file.filename, file.url, file.content_type, file.size});
-    hermes->startTurn(msg, hermesChat::composePrompt(*prompt, attachments));
+    const std::string composed = hermesChat::composePrompt(*prompt, attachments);
+    // 서버 채널 멘션은 그 주제로 스레드를 열어 거기서 대화한다.
+    if (unaddressedOk)
+        hermes->startTurn(msg, composed);
+    else
+        hermes->startThreadTurn(msg, composed, hermesChat::threadName(*prompt));
 }
 
 void BumbleBee::on_button_click(const dpp::button_click_t &event) {

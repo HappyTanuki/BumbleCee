@@ -24,6 +24,10 @@ public:
 
     /// @brief 질문 하나를 Hermes run으로 보내고 진행·답변을 채널에 올린다(별도 스레드).
     void startTurn(const dpp::message& message, const std::string& prompt);
+    /// @brief 서버 채널 질문: 그 메시지로 스레드를 열고 스레드 안에서 대화한다. 열지 못하면 제자리에서 답한다.
+    void startThreadTurn(const dpp::message& message, const std::string& prompt, const std::string& title);
+    /// @brief 봇이 연 대화 스레드인지(멘션 없이 대화)
+    bool isBotThread(dpp::snowflake channel);
     /// @brief 이 채널에 글로 답해야 하는 질문(clarify)이 걸려 있으면 그 답으로 처리한다.
     bool answerPendingClarify(const dpp::message& message);
 
@@ -52,11 +56,20 @@ private:
         std::string text;  ///< 버튼 메시지 본문(결과 표시용)
     };
 
-    void runTurn(dpp::message message, std::string prompt);
+    /// @param channel 진행·답변을 올릴 채널(스레드 대화면 스레드)
+    /// @param reply 원 메시지에 답장으로 달지(원 메시지가 같은 채널에 있을 때만)
+    void runTurn(dpp::message message, std::string prompt, dpp::snowflake channel, bool reply);
+    /// @brief DM 유휴 세션을 주기적으로 교체하는 감시 스레드
+    void idleSweep();
+    /// @brief 유휴면 세대를 올리고 이전 Hermes 세션을 종료(기록 보관) 처리한다.
+    void rotateIfIdle(dpp::snowflake channel);
+    /// @brief Hermes 세션을 종료 상태로 표시한다. 기록은 남는다.
+    void closeSession(const std::string& sessionId, const std::string& reason);
+    bool busy(dpp::snowflake channel) const;
     void showControl(const hermesChat::RunEvent& event, const std::string& runId, dpp::snowflake channel);
     void resolveControl(const std::string& token, const std::string& answer, const std::string& who);
     void expireControls(const std::string& runId);
-    std::string instructionsFor(const dpp::message& message) const;
+    std::string instructionsFor(const dpp::message& message, dpp::snowflake channel) const;
     hermesChat::Api api() const;
 
     std::shared_ptr<dpp::cluster> cluster;

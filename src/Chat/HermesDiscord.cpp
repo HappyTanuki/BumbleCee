@@ -12,6 +12,15 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// DM은 이 시간 동안 대화가 없으면 새 세션으로 넘어간다.
+constexpr std::int64_t IDLE_SECONDS = 300;
+constexpr int IDLE_SWEEP_SECONDS = 30;
+
+std::int64_t epochSeconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
 std::int64_t secondsSince(Clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - start).count();
 }
@@ -69,7 +78,46 @@ std::string clampLabel(const std::string& label) {
 }  // namespace
 
 HermesDiscord::HermesDiscord(std::shared_ptr<dpp::cluster> cluster)
-    : cluster(std::move(cluster)), sessions(SettingsManager::getHERMES_STATE_PATH()) {}
+    : cluster(std::move(cluster)), sessions(SettingsManager::getHERMES_STATE_PATH()) {
+    // 봇 수명과 같으므로 분리해 둔다.
+    std::thread([this]() { idleSweep(); }).detach();
+}
+
+bool HermesDiscord::isBotThread(dpp::snowflake channel) { return sessions.isThread(channel); }
+
+bool HermesDiscord::busy(dpp::snowflake channel) const {
+    std::lock_guard lock(mutex);
+    for (const auto& [runId, run] : runs)
+        if (run.channel == channel) return true;
+    for (const auto& [token, control] : controls)
+        if (control.channel == channel) return true;
+    return false;
+}
+
+void HermesDiscord::closeSession(const std::string& sessionId, const std::string& reason) {
+    const nlohmann::json body = {{"end_reason", reason}};
+    const auto result = hermesChat::request(api(), "PATCH", "/api/sessions/" + sessionId, body.dump());
+    // 한 번도 대화하지 않은 세션은 Hermes에 없다(404).
+    if (result.ok || result.status == 404)
+        cluster->log(dpp::ll_info, "Hermes session closed: " + sessionId + " (" + reason + ")");
+    else
+        cluster->log(dpp::ll_warning, "Hermes session close failed: " + sessionId + ": " + result.error);
+}
+
+void HermesDiscord::rotateIfIdle(dpp::snowflake channel) {
+    if (busy(channel)) return;
+    if (const auto previous = sessions.rotateIfIdle(channel, epochSeconds(), IDLE_SECONDS))
+        closeSession(*previous, "idle_timeout");
+}
+
+void HermesDiscord::idleSweep() {
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(IDLE_SWEEP_SECONDS));
+        if (!enabled()) continue;
+        for (const std::uint64_t channel : sessions.idleChannels(epochSeconds(), IDLE_SECONDS))
+            rotateIfIdle(channel);
+    }
+}
 
 bool HermesDiscord::enabled() const {
     return !SettingsManager::getHERMES_API_URL().empty() && !SettingsManager::getHERMES_API_KEY().empty();
@@ -85,28 +133,53 @@ hermesChat::Api HermesDiscord::api() const {
             SettingsManager::getHERMES_TIMEOUT_SECONDS()};
 }
 
-std::string HermesDiscord::instructionsFor(const dpp::message& message) const {
-    const std::string channel = message.channel_id.str();
+std::string HermesDiscord::instructionsFor(const dpp::message& message, dpp::snowflake target) const {
+    const std::string channel = target.str();
+    const std::string kind = message.guild_id.empty() ? " (DM)" : target != message.channel_id || sessions.isThread(target)
+                                                                       ? " (스레드)" : "";
     return "Discord 봇 '" + cluster->me.username + "'(BumbleBee)를 통한 대화다. 답은 Discord markdown으로 간결하게 쓴다. "
-           "현재 채널 ID: " + channel + (message.guild_id.empty() ? " (DM)" : "") +
+           "현재 채널 ID: " + channel + kind +
            ", 사용자: " + message.author.username + " (" + message.author.id.str() + "). "
            "답변 텍스트는 BumbleBee가 자동으로 전달한다. 파일·이미지를 보내야 하거나, 나중에·정기적으로 먼저 메시지를 보내야 하면 "
            "bumblebee-discord 스킬의 send 스크립트로 이 채널(" + channel + ")에 보낸다. MEDIA: 경로는 Discord로 전달되지 않는다.";
 }
 
 void HermesDiscord::startTurn(const dpp::message& message, const std::string& prompt) {
-    std::thread([this, message, prompt]() { runTurn(message, prompt); }).detach();
+    std::thread([this, message, prompt]() { runTurn(message, prompt, message.channel_id, true); }).detach();
 }
 
-void HermesDiscord::runTurn(dpp::message message, std::string prompt) {
+void HermesDiscord::startThreadTurn(const dpp::message& message, const std::string& prompt, const std::string& title) {
+    cluster->thread_create_with_message(
+        title, message.channel_id, message.id, 1440, 0,
+        [this, message, prompt](const dpp::confirmation_callback_t& result) {
+            if (result.is_error()) {
+                // 이미 스레드 안이거나 권한이 없으면 제자리에서 답한다.
+                cluster->log(dpp::ll_warning, "Hermes thread create failed, answering in place: " +
+                                                  result.get_error().message);
+                startTurn(message, prompt);
+                return;
+            }
+            const dpp::snowflake thread = result.get<dpp::thread>().id;
+            sessions.addThread(thread);
+            std::thread([this, message, prompt, thread]() { runTurn(message, prompt, thread, false); }).detach();
+        });
+}
+
+void HermesDiscord::runTurn(dpp::message message, std::string prompt, dpp::snowflake channel, bool reply) {
     const hermesChat::Api hermes = api();
-    const dpp::snowflake channel = message.channel_id;
+    const bool directMessage = message.guild_id.empty();
     const auto started = Clock::now();
     auto progress = std::make_shared<hermesChat::Progress>();
 
-    // 진행 상황 메시지(원 메시지에 답장)
+    // DM: 유휴 시간이 지났으면(봇이 꺼져 있던 동안 포함) 새 세션으로 넘어간 뒤 활동을 기록한다.
+    if (directMessage) {
+        rotateIfIdle(channel);
+        sessions.touch(channel, epochSeconds());
+    }
+
+    // 진행 상황 메시지(원 메시지와 같은 채널이면 답장)
     dpp::message statusDraft(channel, progress->render(0));
-    statusDraft.set_reference(message.id);
+    if (reply) statusDraft.set_reference(message.id);
     auto status = sendAndWait(*cluster, statusDraft);
     auto editStatus = [&](const std::string& text) {
         if (!status) return;
@@ -117,7 +190,7 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt) {
     const std::string sessionId = sessions.sessionId(channel);
     cluster->log(dpp::ll_info, "Hermes run request: user=" + message.author.id.str() + " session=" + sessionId);
     const auto created = hermesChat::request(hermes, "POST", "/v1/runs",
-                                             hermesChat::buildRunBody(prompt, sessionId, instructionsFor(message)));
+                                             hermesChat::buildRunBody(prompt, sessionId, instructionsFor(message, channel)));
     std::string runId;
     if (created.ok) {
         const auto json = nlohmann::json::parse(created.body, nullptr, false);
@@ -199,6 +272,8 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt) {
         std::lock_guard lock(mutex);
         runs.erase(runId);
     }
+    // 유휴 시계는 답이 끝난 때부터 다시 잰다.
+    if (directMessage) sessions.touch(channel, epochSeconds());
 
     const std::int64_t elapsed = secondsSince(started);
     std::string finished = "✅ 완료";
@@ -215,7 +290,7 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt) {
     auto chunks = hermesChat::splitMessage(output);
     for (std::size_t i = 0; i < chunks.size(); ++i) {
         dpp::message out(channel, chunks[i]);
-        if (i == 0) out.set_reference(message.id);
+        if (i == 0 && reply) out.set_reference(message.id);
         // 순서를 지키기 위해 조각마다 전송 완료를 기다린다.
         if (!sendAndWait(*cluster, out)) cluster->log(dpp::ll_warning, "Hermes reply chunk failed");
     }
@@ -379,8 +454,10 @@ bool HermesDiscord::onSlash(const dpp::slashcommand_t& event) {
     const dpp::snowflake channel = event.command.channel_id;
 
     if (name == "new") {
+        const std::string previous = sessions.sessionId(channel);
         const std::string sessionId = sessions.rotate(channel);
         event.reply("🆕 새 대화를 시작합니다. (`" + sessionId + "`)");
+        std::thread([this, previous]() { closeSession(previous, "new_command"); }).detach();
         return true;
     }
 
