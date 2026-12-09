@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <future>
+#include <mutex>
+#include <thread>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -199,6 +202,31 @@ int topicTextTests() {
     const auto idle = hc::idleSeed({"A주제", "A요약", "sid-9", 1});
     if (!contains(idle, "A요약") || !contains(idle, "sid-9") || !contains(idle, "session_search"))
         return fail(182, "idle seed");
+    return 0;
+}
+
+int channelQueueTests() {
+    hc::ChannelQueue queue;
+    std::vector<int> order;
+    std::mutex orderMutex;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    auto record = [&](int n) { std::lock_guard lock(orderMutex); order.push_back(n); };
+    if (!queue.push(1, [&, gate] { gate.wait(); record(1); })) return fail(190, "first push must start drain");
+    std::thread worker([&] { queue.drain(1); });
+    // 처리 중에 들어온 작업은 drain을 새로 시작하지 않고 뒤에 붙는다.
+    if (queue.push(1, [&] { record(2); })) return fail(191, "push while busy started drain");
+    if (queue.push(1, [&] { record(3); })) return fail(192, "push while busy started drain");
+    if (queue.pending(1) != 3) return fail(193, "pending count");
+    // 다른 채널은 따로 돈다.
+    if (!queue.push(2, [&] { record(9); })) return fail(194, "other channel blocked");
+    queue.drain(2);
+    release.set_value();
+    worker.join();
+    if (order != std::vector<int>{9, 1, 2, 3}) return fail(195, "queue order");
+    if (queue.pending(1) != 0) return fail(196, "queue not emptied");
+    if (!queue.push(1, [&] { record(4); })) return fail(197, "drain did not reset after empty");
+    queue.drain(1);
     return 0;
 }
 
@@ -480,7 +508,7 @@ int main() {
     for (int (*test)() : {extractPromptTests, splitMessageTests, composePromptTests, runBodyTests, parseSseTests,
                           progressTests, buttonIdTests, requestTests, streamEventsTests, sessionStoreTests,
                           threadNameTests, idleSessionTests, hermesAliveTests, topicSplitTests,
-                          sessionTipTests, topicArchiveTests, topicTextTests}) {
+                          sessionTipTests, topicArchiveTests, topicTextTests, channelQueueTests}) {
         if (const int r = test(); r != 0) return r;
     }
     return 0;

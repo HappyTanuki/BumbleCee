@@ -143,6 +143,21 @@ bool hermesAlive(const Api& api, int timeoutSeconds = 5);
 /// @return curl 종료 코드
 int streamEvents(const Api& api, std::string_view runId, const std::function<bool(const RunEvent&)>& onEvent);
 
+/// @brief 채널별 순서 큐. 같은 세션에 run이 겹치면 Hermes가 중간 답을 합쳐 버리므로 한 채널은 한 번에 하나씩 처리한다.
+class ChannelQueue {
+public:
+    /// @brief 작업을 넣는다. 이 채널에 처리 중인 작업이 없으면 true(호출자가 drain을 시작한다).
+    bool push(std::uint64_t channelId, std::function<void()> job);
+    /// @brief 이 채널의 작업을 넣은 순서대로 모두 실행한다.
+    void drain(std::uint64_t channelId);
+    /// @brief 처리 중인 것을 포함한 대기 작업 수
+    std::size_t pending(std::uint64_t channelId) const;
+
+private:
+    std::unordered_map<std::uint64_t, std::vector<std::function<void()>>> queues;
+    mutable std::mutex mutex;
+};
+
 /// @brief 채널별 Hermes 세션 세대 번호를 JSON 파일에 보존한다(재시작 후에도 대화 유지, /new는 세대 증가).
 class SessionStore {
 public:
