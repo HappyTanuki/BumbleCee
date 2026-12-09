@@ -1,0 +1,13 @@
+FROM happytanuki12/bumblebee:latest
+
+COPY libdpp-10.1.6-linux-x64.deb /tmp/libdpp.deb
+RUN echo "eb24f2ec62ded010115b264c8f1f4aa1a742a724f19c0780aec788e2a327336c  /tmp/libdpp.deb" | sha256sum -c - \
+    && dpkg -i /tmp/libdpp.deb \
+    && rm /tmp/libdpp.deb
+RUN ln -sf /usr/bin/ffmpeg /ffmpeg
+COPY streamOpus.sh /streamOpus.sh.crlf
+RUN tr -d '\r' < /streamOpus.sh.crlf > /streamOpus.sh \
+    && rm /streamOpus.sh.crlf \
+    && chmod +x /streamOpus.sh
+COPY build/BumbleCee /BumbleCee
+ENTRYPOINT ["/usr/bin/tini", "--", "./BumbleCee"]

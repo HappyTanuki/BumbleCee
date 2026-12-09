@@ -7,9 +7,10 @@ namespace bumbleBee {
 
 void MusicQueue::enqueue(std::shared_ptr<MusicQueueElement> Element) {
     std::lock_guard<std::mutex> lock(queueMutex);
-        queue.push_back(Element);
-    if (queue.size() == 1) // 이전에 하나도 없었다는 말이므로.
-        currentPlayingPosition = queue.begin(); // 첫번째 곡으로 iterator를 옮겨준다.
+    queue.push_back(Element);
+    // 재생 중인 곡이 없으면(빈 큐이거나 반복이 꺼진 채 마지막 곡이 끝난 경우) 새 곡을 현재 곡으로 지정한다.
+    if (currentPlayingPosition == queue.end())
+        currentPlayingPosition = --queue.end();
 }
 
 std::shared_ptr<MusicQueueElement> MusicQueue::dequeue() {
@@ -17,23 +18,6 @@ std::shared_ptr<MusicQueueElement> MusicQueue::dequeue() {
     auto value = queue.front();
     queue.pop_front();
     return value;
-}
-std::list<std::shared_ptr<MusicQueueElement>>::iterator MusicQueue::findById(std::string id) {
-    std::lock_guard<std::mutex> lock(queueMutex);
-    int index = 0;
-    for (auto iter = queue.begin(); iter != queue.end(); iter++) {
-        if ((*iter).get()->id == id)
-            return iter;
-    }
-    return queue.end();
-}
-std::list<std::shared_ptr<MusicQueueElement>>::iterator MusicQueue::findByIndex(int index) {
-    std::lock_guard<std::mutex> lock(queueMutex);
-    if (index < 0)
-        return queue.end();
-    if (index == 0)
-        return currentPlayingPosition;
-    return std::next(queue.begin(), index - 1);
 }
 std::shared_ptr<MusicQueueElement> MusicQueue::nowplaying() {
     std::lock_guard<std::mutex> lock(queueMutex);
@@ -44,6 +28,8 @@ std::shared_ptr<MusicQueueElement> MusicQueue::nowplaying() {
 }
 std::list<std::shared_ptr<MusicQueueElement>>::iterator MusicQueue::next_music() {
     std::lock_guard<std::mutex> lock(queueMutex);
+    if (queue.empty())
+        return queue.end();
     if (currentPlayingPosition == --queue.end() && repeat)
         currentPlayingPosition = queue.begin();
     else if (currentPlayingPosition == --queue.end() && !repeat) // 반복이 꺼져있을 때 큐 재생이 끝난 경우
@@ -70,24 +56,36 @@ void MusicQueue::clear() {
     queue.clear();
     currentPlayingPosition = queue.begin();
 }
-std::shared_ptr<MusicQueueElement> MusicQueue::erase(std::list<std::shared_ptr<MusicQueueElement>>::iterator it) {
+EraseResult MusicQueue::eraseAtDisplayPosition(int position) {
     std::lock_guard<std::mutex> lock(queueMutex);
-    if (it == queue.end())
-        return nullptr;
-    
-    if (currentPlayingPosition == it) {
-        auto removedValue = *it;
-        auto after = queue.erase(currentPlayingPosition++);
-        if (after == queue.end())
-            currentPlayingPosition = --queue.end();
-        return removedValue;
+    if (position < 0 || queue.empty())
+        return {};
+
+    auto target = queue.end();
+    if (position == 0) {
+        target = currentPlayingPosition;
     }
     else {
-        auto removedValue = *it;
-        queue.erase(it);
-        return removedValue;
+        target = queue.begin();
+        const int offset = position - 1;
+        for (int index = 0; index < offset && target != queue.end(); ++index)
+            ++target;
     }
+
+    if (target == queue.end())
+        return {};
+
+    const bool removedCurrent = target == currentPlayingPosition;
+    const std::shared_ptr<MusicQueueElement> removed = *target;
+    const auto after = queue.erase(target);
+    if (removedCurrent) {
+        currentPlayingPosition = after;
+        if (currentPlayingPosition == queue.end() && repeat && !queue.empty())
+            currentPlayingPosition = queue.begin();
+    }
+    return {removed, removedCurrent};
 }
+
 std::pair<std::shared_ptr<std::list<std::shared_ptr<MusicQueueElement>>>, std::list<std::shared_ptr<MusicQueueElement>>::iterator>
     MusicQueue::getQueueCopy() {
     std::lock_guard<std::mutex> lock(queueMutex);
@@ -107,9 +105,5 @@ std::pair<std::shared_ptr<std::list<std::shared_ptr<MusicQueueElement>>>, std::l
 int MusicQueue::size() {
     std::lock_guard<std::mutex> lock(queueMutex);
     return queue.size();
-}
-std::list<std::shared_ptr<MusicQueueElement>>::iterator MusicQueue::end() {
-    std::lock_guard<std::mutex> lock(queueMutex);
-    return queue.end();
 }
 }

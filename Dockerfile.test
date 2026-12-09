@@ -1,0 +1,32 @@
+FROM happytanuki12/bumblebee:latest AS runtime_base
+
+FROM ubuntu:24.04 AS build
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake libboost-all-dev libssl-dev libopus-dev libopusfile-dev libogg-dev liboggz2-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY libdpp-10.1.6-linux-x64.deb /tmp/libdpp.deb
+RUN echo "eb24f2ec62ded010115b264c8f1f4aa1a742a724f19c0780aec788e2a327336c  /tmp/libdpp.deb" | sha256sum -c - \
+    && dpkg -i /tmp/libdpp.deb \
+    && rm /tmp/libdpp.deb
+WORKDIR /src
+COPY CMakeLists.txt ./
+COPY include ./include
+COPY src ./src
+COPY tests ./tests
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+    && cmake --build build -j2 \
+    && ctest --test-dir build --output-on-failure
+
+FROM runtime_base
+COPY libdpp-10.1.6-linux-x64.deb /tmp/libdpp.deb
+RUN echo "eb24f2ec62ded010115b264c8f1f4aa1a742a724f19c0780aec788e2a327336c  /tmp/libdpp.deb" | sha256sum -c - \
+    && dpkg -i /tmp/libdpp.deb \
+    && rm /tmp/libdpp.deb
+RUN ln -sf /usr/bin/ffmpeg /ffmpeg
+COPY streamOpus.sh /streamOpus.sh.crlf
+RUN tr -d '\r' < /streamOpus.sh.crlf > /streamOpus.sh \
+    && rm /streamOpus.sh.crlf \
+    && chmod +x /streamOpus.sh
+COPY --from=build /src/build/BumbleCee /BumbleCee
+ENTRYPOINT ["/usr/bin/tini", "--", "./BumbleCee"]

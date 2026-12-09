@@ -1,10 +1,63 @@
 #include <Commands/BumbleBeeCommand.hpp>
-#include <Utils/ConsoleUtils.hpp>
+#include <Utils/ProcessRunner.hpp>
+#include <Utils/TrackMetadata.hpp>
 #include <Settings/SettingsManager.hpp>
-#include <dpp/nlohmann/json.hpp>
 #include <Utils/QueuedMusicListEmbedProvider.hpp>
-#include <Utils/ConsoleUtils.hpp>
 #include <variant>
+
+namespace {
+struct MusicLoadResult {
+    std::shared_ptr<bumbleBee::MusicQueueElement> music;
+    std::string error;
+};
+
+MusicLoadResult loadMusic(
+    const std::string& id,
+    const std::string& query,
+    const dpp::user& user
+) {
+    try {
+        const bumbleBee::ProcessResult process = bumbleBee::ProcessRunner::run({
+            .executable = bumbleBee::SettingsManager::getYTDLP_CMD(),
+            .arguments = {
+                "--default-search",
+                "ytsearch",
+                "--flat-playlist",
+                "--skip-download",
+                "--quiet",
+                "--ignore-errors",
+                "-J",
+                "http://youtu.be/" + id
+            }
+        });
+        if (process.exitCode != 0 || process.standardOutput.empty())
+            return {nullptr, process.standardError.empty() ? "yt-dlp returned no metadata" : process.standardError};
+
+        const bumbleBee::TrackMetadataResult parsed =
+            bumbleBee::parseTrackMetadata(process.standardOutput);
+        if (!parsed.metadata)
+            return {nullptr, parsed.error};
+
+        dpp::embed embed = dpp::embed()
+            .set_color(dpp::colors::sti_blue)
+            .set_title(parsed.metadata->title)
+            .set_description(parsed.metadata->uploader)
+            .add_field("길이", parsed.metadata->durationText, true);
+        if (!parsed.metadata->webpageUrl.empty())
+            embed.set_url(parsed.metadata->webpageUrl);
+        if (!parsed.metadata->thumbnail.empty())
+            embed.set_image(parsed.metadata->thumbnail);
+
+        return {
+            std::make_shared<bumbleBee::MusicQueueElement>(id, query, user, embed),
+            {}
+        };
+    }
+    catch (const std::exception& exception) {
+        return {nullptr, exception.what()};
+    }
+}
+}
 
 namespace bumbleBee::commands {
     void Play::execute(const dpp::slashcommand_t &event) {
@@ -26,18 +79,23 @@ namespace bumbleBee::commands {
         std::string query = std::get<std::string>(event.get_parameter("query"));
         // query = "\"" + query + "\"";
 
-        std::queue<std::string> ids =
-            ConsoleUtils::safe_execute_command(
-            SettingsManager::getYTDLP_CMD(), {
-            "--default-search",
-            "ytsearch",
-            "--flat-playlist",
-            "--skip-download",
-            "--quiet",
-            "--ignore-errors",
-            "--print",
-            "id",
-            query});
+        std::queue<std::string> ids;
+        const ProcessResult idResult = ProcessRunner::run({
+            .executable = SettingsManager::getYTDLP_CMD(),
+            .arguments = {
+                "--default-search",
+                "ytsearch",
+                "--flat-playlist",
+                "--skip-download",
+                "--quiet",
+                "--ignore-errors",
+                "--print",
+                "id",
+                query
+            }
+        });
+        for (const std::string& id : idResult.outputLines())
+            ids.push(id);
 
         std::queue<std::shared_ptr<MusicQueueElement>> musics;
 
@@ -45,7 +103,7 @@ namespace bumbleBee::commands {
 
         dpp::message msg;
 
-        if (musicManager->size(event.command.guild_id) == 0)
+        if (musicManager->getNowPlaying(event.command.guild_id).id.empty()) // 재생 중인 곡이 없으면 추가한 곡이 바로 재생된다.
             msg.content = "다음 곡을 재생합니다:";
         else
             msg.content = "큐에 다음 곡을 추가했습니다:";
@@ -55,48 +113,14 @@ namespace bumbleBee::commands {
                 ids.pop();
             }
 
-            std::string jsonData = ConsoleUtils::safe_execute_command(SettingsManager::getYTDLP_CMD(), {
-                "--default-search",
-                "ytsearch",
-                "--flat-playlist",
-                "--skip-download",
-                "--quiet",
-                "--ignore-errors",
-                "-J",
-                "http://youtu.be/" + ids.front()
-            }).front();
-
-            std::istringstream iss(jsonData);
-            nlohmann::json videoDataJson;
-            iss >> videoDataJson;
-
-            time_t SongLength = int(videoDataJson["duration"]);
-            char SongLengthStr[13];
-            tm t;
-            t.tm_mday = SongLength / 86400;
-            t.tm_hour = (SongLength % 86400)/3600;
-            t.tm_min = (SongLength % 3600)/60;
-            t.tm_sec = SongLength%60;
-            if (t.tm_mday > 0)
-                strftime(SongLengthStr, sizeof(SongLengthStr), "%d:%H:%M:%S", &t);
-            else if (t.tm_hour > 0)
-                strftime(SongLengthStr, sizeof(SongLengthStr), "%H:%M:%S", &t);
+            const MusicLoadResult loaded = loadMusic(ids.front(), query, event.command.usr);
+            if (loaded.music)
+                musics.push(loaded.music);
             else
-                strftime(SongLengthStr, sizeof(SongLengthStr), "%M:%S", &t);
-
-            dpp::embed embed = dpp::embed()
-                .set_color(dpp::colors::sti_blue)
-                .set_title(std::string(videoDataJson["title"]))
-                .set_description(std::string(videoDataJson["uploader"]))
-                .set_url(std::string(videoDataJson["webpage_url"]))
-                .set_image(std::string(videoDataJson["thumbnail"]))
-                .add_field(
-                    "길이",
-                    SongLengthStr,
-                    true
+                event.from()->creator->log(
+                    dpp::ll_warning,
+                    "Skipping metadata for " + ids.front() + ": " + loaded.error
                 );
-
-            musics.push(std::make_shared<MusicQueueElement>(ids.front(), query, event.command.usr, embed));
             ids.pop();
         }
 
@@ -110,54 +134,24 @@ namespace bumbleBee::commands {
                 dpp::cluster* cluster,
                 std::shared_ptr<MusicPlayManager> manager
                 ) {
+                    try {
                     while (!ids.empty()) {
                         if (ids.front() == "") {
                             ids.pop();
                             continue;
                         }
 
-                        std::string jsonData = ConsoleUtils::safe_execute_command(SettingsManager::getYTDLP_CMD(), {
-                            "--default-search",
-                            "ytsearch",
-                            "--flat-playlist",
-                            "--skip-download",
-                            "--quiet",
-                            "--ignore-errors",
-                            "-J",
-                            "http://youtu.be/" + ids.front()
-                        }).front();
-            
-                        std::istringstream iss(jsonData);
-                        nlohmann::json videoDataJson;
-                        iss >> videoDataJson;
-
-                        time_t SongLength = int(videoDataJson["duration"]);
-                        char SongLengthStr[13];
-                        tm t;
-                        t.tm_mday = SongLength / 86400;
-                        t.tm_hour = (SongLength % 86400)/3600;
-                        t.tm_min = (SongLength % 3600)/60;
-                        t.tm_sec = SongLength%60;
-                        if (t.tm_mday > 0)
-                            strftime(SongLengthStr, sizeof(SongLengthStr), "%d:%H:%M:%S", &t);
-                        else if (t.tm_hour > 0)
-                            strftime(SongLengthStr, sizeof(SongLengthStr), "%H:%M:%S", &t);
-                        else
-                            strftime(SongLengthStr, sizeof(SongLengthStr), "%M:%S", &t);
-
-                        dpp::embed embed = dpp::embed()
-                            .set_color(dpp::colors::sti_blue)
-                            .set_title(std::string(videoDataJson["title"]))
-                            .set_description(std::string(videoDataJson["uploader"]))
-                            .set_url(std::string(videoDataJson["webpage_url"]))
-                            .set_image(std::string(videoDataJson["thumbnail"]))
-                            .add_field(
-                                "길이",
-                                SongLengthStr,
-                                true
+                        const MusicLoadResult loaded = loadMusic(ids.front(), query, user);
+                        if (!loaded.music) {
+                            cluster->log(
+                                dpp::ll_warning,
+                                "Skipping metadata for " + ids.front() + ": " + loaded.error
                             );
+                            ids.pop();
+                            continue;
+                        }
 
-                        auto music = std::make_shared<MusicQueueElement>(ids.front(), query, user, embed);
+                        const auto music = loaded.music;
 
                         cluster->log(dpp::ll_info, "Enqueuing " + music->embed.title + " - " + music->id);
                         manager->queue_music(guildId, music);
@@ -196,6 +190,16 @@ namespace bumbleBee::commands {
                         messageSentCondition.wait(lock, [&](){ return messagesent; });
                         queued.pop();
                     }
+                    }
+                    catch (const std::exception& exception) {
+                        cluster->log(
+                            dpp::ll_error,
+                            std::string("Playlist worker failed without terminating the bot: ") + exception.what()
+                        );
+                    }
+                    catch (...) {
+                        cluster->log(dpp::ll_error, "Playlist worker failed with an unknown error");
+                    }
                 },
                 ids,
                 event.command.guild_id,
@@ -215,22 +219,11 @@ namespace bumbleBee::commands {
             musics.pop();
 
             event.edit_original_response(msg);
-            musicManager->queuedCondition.notify_all();
+            musicManager->notifyQueueChanged(event.command.guild_id);
         }
         else {
             msg.content = "검색 결과가 없습니다";
             event.edit_original_response(msg);
-        }
-
-        if (musicManager->getNowPlaying(event.command.guild_id).id == "") {
-            dpp::voiceconn* v = event.from()->get_voice(event.command.guild_id);
-
-            if (!v || !v->voiceclient || !v->voiceclient->is_ready()) {
-                event.edit_original_response(dpp::message("현재 음성 채팅방에 있는 상태가 아닙니다!"));
-                return;
-            }
-            v->voiceclient->insert_marker();
-            v->voiceclient->pause_audio(false);
         }
     }
 

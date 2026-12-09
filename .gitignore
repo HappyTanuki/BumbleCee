@@ -5,3 +5,6 @@ Music
 yt-dlp
 ffmpeg
 password
+# 빌드 산출물·고정 DPP 의존성
+.deps/
+build-*/

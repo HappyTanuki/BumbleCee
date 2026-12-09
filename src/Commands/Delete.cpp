@@ -20,6 +20,13 @@ namespace bumbleBee::commands {
         else
             removed = musicManager->remove(event.command.guild_id, v->voiceclient.get(), pos);
 
+        if (!removed) {
+            event.edit_original_response(dpp::message(
+                std::string("삭제할 항목이 없습니다. Pos :") + std::to_string(pos)
+            ));
+            return;
+        }
+
         dpp::message msg("다음 항목을 큐에서 삭제했습니다!:");
         msg.add_embed(removed->embed);
 

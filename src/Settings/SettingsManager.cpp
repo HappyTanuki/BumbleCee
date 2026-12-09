@@ -1,6 +1,6 @@
 #include <Settings/SettingsManager.hpp>
 #include <dpp/nlohmann/json.hpp>
-#include <Utils/ConsoleUtils.hpp>
+#include <Utils/ProcessRunner.hpp>
 #include <fstream>
 #include <sstream>
 
@@ -14,20 +14,28 @@ bool SettingsManager::REGISTER_COMMAND = false;
 
 bool SettingsManager::validateToken() {
     nlohmann::json response;
-    std::string curl = ConsoleUtils::safe_execute_command("/usr/bin/which", {"curl"}).front();
-    if (curl == "") {
+    const ProcessResult curlLookup = ProcessRunner::run({
+        .executable = "/usr/bin/which",
+        .arguments = {"curl"}
+    });
+    const std::vector<std::string> curlLines = curlLookup.outputLines();
+    if (curlLines.empty()) {
         std::cout << "curl is unavaliable. unresolable error please install curl." << std::endl;
         return false;
     }
+    const std::string& curl = curlLines.front();
 
-    std::string stresult = ConsoleUtils::safe_execute_command(curl, {
-        "-sX",
-        "GET",
-        "https://discord.com/api/v10/users/@me",
-        "-H",
-        "Authorization: Bot " + TOKEN + ""
-    }).front();
-    std::stringstream ss(stresult);
+    const ProcessResult tokenCheck = ProcessRunner::run({
+        .executable = curl,
+        .arguments = {
+            "-sX",
+            "GET",
+            "https://discord.com/api/v10/users/@me",
+            "-H",
+            std::string("Authorization: ") + "Bot " + TOKEN
+        }
+    });
+    std::stringstream ss(tokenCheck.standardOutput);
     ss >> response;
 
     if (response.contains("message") && response["message"] == "401: Unauthorized") {

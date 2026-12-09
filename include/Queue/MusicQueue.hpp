@@ -8,6 +8,11 @@
 
 namespace bumbleBee {
 
+struct EraseResult {
+    std::shared_ptr<MusicQueueElement> removed;
+    bool removedCurrent{false};
+};
+
 class MusicQueue {
 public:
     MusicQueue() {
@@ -19,10 +24,6 @@ public:
         enqueue(std::shared_ptr<MusicQueueElement> Element);
     std::shared_ptr<MusicQueueElement>
         dequeue();
-    std::list<std::shared_ptr<MusicQueueElement>>::iterator
-        findById(std::string id);
-    std::list<std::shared_ptr<MusicQueueElement>>::iterator
-        findByIndex(int index);
     std::shared_ptr<MusicQueueElement>
         nowplaying();
     std::list<std::shared_ptr<MusicQueueElement>>::iterator
@@ -31,21 +32,18 @@ public:
         jump_to_index(int idx);
     void
         clear();
-    std::shared_ptr<MusicQueueElement>
-        erase(std::list<std::shared_ptr<MusicQueueElement>>::iterator it);
+    EraseResult
+        eraseAtDisplayPosition(int position);
     std::pair<std::shared_ptr<std::list<std::shared_ptr<MusicQueueElement>>>, std::list<std::shared_ptr<MusicQueueElement>>::iterator>
         getQueueCopy();
     int
         size();
-    std::list<std::shared_ptr<MusicQueueElement>>::iterator
-        end();
 
     bool repeat;
 
-    std::list<std::shared_ptr<MusicQueueElement>>::iterator currentPlayingPosition;
-
 private:
     std::list<std::shared_ptr<MusicQueueElement>> queue;
+    std::list<std::shared_ptr<MusicQueueElement>>::iterator currentPlayingPosition;
     std::mutex queueMutex;
 };
 }

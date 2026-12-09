@@ -8,8 +8,7 @@ namespace bumbleBee::commands {
             event.edit_original_response(dpp::message("스킵하려면 음악을 재생중이어야 합니다!"));
             return;
         }
-        v->voiceclient->stop_audio();
-        v->voiceclient->insert_marker();
+        musicManager->skip(event.command.guild_id, v->voiceclient.get());
 
         event.edit_original_response(dpp::message("스킵했습니다!"));
     }
