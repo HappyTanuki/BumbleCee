@@ -441,6 +441,39 @@ std::string threadName(std::string_view prompt) {
     return trim(std::string_view(line).substr(0, keep)) + "…";
 }
 
+bool ChannelQueue::push(std::uint64_t channelId, std::function<void()> job) {
+    std::lock_guard lock(mutex);
+    auto& queue = queues[channelId];
+    queue.push_back(std::move(job));
+    return queue.size() == 1;
+}
+
+void ChannelQueue::drain(std::uint64_t channelId) {
+    for (;;) {
+        std::function<void()> job;
+        {
+            std::lock_guard lock(mutex);
+            const auto it = queues.find(channelId);
+            if (it == queues.end() || it->second.empty()) return;
+            job = it->second.front();
+        }
+        job();
+        std::lock_guard lock(mutex);
+        auto& queue = queues[channelId];
+        queue.erase(queue.begin());
+        if (queue.empty()) {
+            queues.erase(channelId);
+            return;
+        }
+    }
+}
+
+std::size_t ChannelQueue::pending(std::uint64_t channelId) const {
+    std::lock_guard lock(mutex);
+    const auto it = queues.find(channelId);
+    return it == queues.end() ? 0 : it->second.size();
+}
+
 SessionStore::SessionStore(std::string p) : path(std::move(p)) { load(); }
 
 std::string SessionStore::sessionId(std::uint64_t channelId) {
