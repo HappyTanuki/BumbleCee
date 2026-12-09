@@ -155,13 +155,30 @@ std::string composePrompt(std::string_view text, const std::vector<Attachment>& 
     return prompt;
 }
 
-std::string buildRunBody(std::string_view input, std::string_view sessionId, std::string_view instructions) {
-    const nlohmann::json body = {
+std::string buildRunBody(std::string_view input, std::string_view sessionId, std::string_view instructions,
+                         std::string_view model, std::string_view provider) {
+    nlohmann::json body = {
         {"input", std::string(input)},
         {"session_id", std::string(sessionId)},
         {"instructions", std::string(instructions)},
     };
+    if (!model.empty()) body["model"] = std::string(model);
+    if (!provider.empty()) body["provider"] = std::string(provider);
     return body.dump();
+}
+
+TopicSplit extractTopicSplit(std::string_view output) {
+    const std::string text = trim(output);
+    const auto lineStart = text.rfind('\n');
+    const std::string last = trim(lineStart == std::string::npos ? text : text.substr(lineStart + 1));
+    static const std::string OPEN = "[[새주제:";
+    if (last.rfind(OPEN, 0) != 0 || last.size() < OPEN.size() + 2 || last.compare(last.size() - 2, 2, "]]") != 0)
+        return {std::string(output), std::nullopt};
+    TopicSplit split;
+    split.text = lineStart == std::string::npos ? "" : trim(text.substr(0, lineStart));
+    const std::string title = trim(last.substr(OPEN.size(), last.size() - OPEN.size() - 2));
+    if (!title.empty()) split.title = threadName(title);
+    return split;
 }
 
 std::string sessionIdFor(std::uint64_t channelId, int generation) {
@@ -358,8 +375,25 @@ std::string SessionStore::rotate(std::uint64_t channelId) {
     std::lock_guard lock(mutex);
     const int generation = ++generations[channelId];
     lastActivity.erase(channelId);
+    tips.erase(channelId);
     save();
     return sessionIdFor(channelId, generation);
+}
+
+void SessionStore::setTip(std::uint64_t channelId, const std::string& sessionId) {
+    std::lock_guard lock(mutex);
+    if (sessionId.empty()) return;
+    auto& tip = tips[channelId];
+    if (tip == sessionId) return;
+    tip = sessionId;
+    save();
+}
+
+std::string SessionStore::liveSessionId(std::uint64_t channelId) {
+    std::lock_guard lock(mutex);
+    if (const auto tip = tips.find(channelId); tip != tips.end()) return tip->second;
+    const auto it = generations.find(channelId);
+    return sessionIdFor(channelId, it == generations.end() ? 0 : it->second);
 }
 
 void SessionStore::touch(std::uint64_t channelId, std::int64_t now) {
@@ -384,6 +418,10 @@ std::optional<std::string> SessionStore::rotateIfIdle(std::uint64_t channelId, s
     lastActivity.erase(it);
     int& generation = generations[channelId];
     std::string previous = sessionIdFor(channelId, generation);
+    if (const auto tip = tips.find(channelId); tip != tips.end()) {
+        previous = tip->second;
+        tips.erase(tip);
+    }
     ++generation;
     save();
     return previous;
@@ -423,6 +461,14 @@ void SessionStore::load() {
     }
     readMap(json["generations"], generations);
     if (json.contains("lastActivity")) readMap(json["lastActivity"], lastActivity);
+    if (json.contains("tips") && json["tips"].is_object())
+        for (const auto& [key, value] : json["tips"].items()) {
+            if (!value.is_string()) continue;
+            try {
+                tips[std::stoull(key)] = value.get<std::string>();
+            } catch (...) {
+            }
+        }
     if (json.contains("threads") && json["threads"].is_array())
         for (const auto& id : json["threads"])
             if (id.is_number_unsigned()) threads.push_back(id.get<std::uint64_t>());
@@ -436,6 +482,9 @@ void SessionStore::save() const {
         json["generations"][std::to_string(channel)] = generation;
     for (const auto& [channel, at] : lastActivity)
         json["lastActivity"][std::to_string(channel)] = at;
+    json["tips"] = nlohmann::json::object();
+    for (const auto& [channel, tip] : tips)
+        json["tips"][std::to_string(channel)] = tip;
     // 임시 파일에 쓰고 교체해 중간에 끊겨도 기존 파일을 지킨다.
     const std::string temporary = path + ".tmp";
     {
