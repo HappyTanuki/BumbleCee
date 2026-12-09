@@ -27,6 +27,10 @@ std::vector<std::string> ProcessResult::outputLines() const {
     return lines;
 }
 
+int ProcessRunner::runStreaming(const ProcessSpec&, const std::function<bool(const std::string&)>&) {
+    return -2;  // RED: 미구현
+}
+
 ProcessResult ProcessRunner::run(const ProcessSpec& spec) {
     namespace bp = boost::process;
 

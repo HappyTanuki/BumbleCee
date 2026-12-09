@@ -10,11 +10,14 @@
 
 namespace {
 constexpr std::uint64_t BOT_ID = 715916486123978812ULL;
+namespace hc = bumbleBee::hermesChat;
 
 int fail(int code, const std::string& what) {
     std::cerr << what << "\n";
     return code;
 }
+
+bool contains(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
 
 // Discord 기준 길이: UTF-16 code unit 수 (astral 문자는 2)
 std::size_t discordLength(const std::string& text) {
@@ -28,7 +31,7 @@ std::size_t discordLength(const std::string& text) {
 }
 
 int extractPromptTests() {
-    using bumbleBee::hermesChat::extractPrompt;
+    using hc::extractPrompt;
     // 서버 채널: 봇 멘션이 없으면 응답하지 않는다.
     if (extractPrompt("hello", BOT_ID, false)) return fail(1, "unaddressed guild message was accepted");
     // 다른 사용자 멘션은 봇 호출이 아니다.
@@ -52,7 +55,7 @@ int extractPromptTests() {
 }
 
 int splitMessageTests() {
-    using bumbleBee::hermesChat::splitMessage;
+    using hc::splitMessage;
     if (splitMessage("짧은 답", 1900) != std::vector<std::string>{"짧은 답"}) return fail(10, "short text was split");
     if (!splitMessage("", 1900).empty()) return fail(11, "empty text produced chunks");
 
@@ -81,58 +84,186 @@ int splitMessageTests() {
     return 0;
 }
 
-int requestBodyTests() {
-    const std::string body = bumbleBee::hermesChat::buildRequestBody("질문 \"따옴표\"", "discord-42");
-    const auto json = nlohmann::json::parse(body);
-    if (json.value("input", "") != "질문 \"따옴표\"") return fail(20, "input not preserved");
-    if (json.value("conversation", "") != "discord-42") return fail(21, "conversation not set");
-    if (!json.value("store", false)) return fail(22, "store not enabled");
-    if (json.value("stream", true)) return fail(23, "stream must be false");
+int composePromptTests() {
+    if (hc::composePrompt("그냥 질문", {}) != "그냥 질문") return fail(20, "plain prompt changed");
+    const std::vector<hc::Attachment> files{
+        {"photo.png", "https://cdn.discordapp.com/a/photo.png?ex=1", "image/png", 2048},
+        {"log.txt", "https://cdn.discordapp.com/a/log.txt", "text/plain", 10},
+    };
+    const std::string prompt = hc::composePrompt("이거 봐줘", files);
+    if (prompt.rfind("이거 봐줘", 0) != 0) return fail(21, "text must come first");
+    for (const auto& f : files)
+        if (!contains(prompt, f.filename) || !contains(prompt, f.url) || !contains(prompt, f.contentType))
+            return fail(22, "attachment line missing: " + f.filename);
+    // 본문 없이 첨부만 보내도 질문이 된다.
+    if (hc::composePrompt("", files).empty()) return fail(23, "attachment-only prompt empty");
     return 0;
 }
 
-int parseResponseTests() {
-    using bumbleBee::hermesChat::parseResponseText;
-    const std::string ok = R"({"status":"completed","output":[
-        {"type":"function_call","name":"terminal","arguments":"{}","call_id":"c1"},
-        {"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"확인 중"}]},
-        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"최종 "},{"type":"output_text","text":"답변"}]}
-    ]})";
-    auto text = parseResponseText(ok);
-    if (!text || *text != "최종 답변") return fail(30, "final message text not extracted");
-    if (parseResponseText("not json")) return fail(31, "invalid json accepted");
-    if (parseResponseText(R"({"output":[]})")) return fail(32, "empty output accepted");
-    if (parseResponseText(R"({"error":{"message":"bad"}})")) return fail(33, "error body accepted");
+int runBodyTests() {
+    const auto json = nlohmann::json::parse(hc::buildRunBody("질문 \"따옴표\"", "bumblebee-42-0", "지시"));
+    if (json.value("input", "") != "질문 \"따옴표\"") return fail(30, "input not preserved");
+    if (json.value("session_id", "") != "bumblebee-42-0") return fail(31, "session_id not set");
+    if (json.value("instructions", "") != "지시") return fail(32, "instructions not set");
+    if (hc::sessionIdFor(42, 0) != "bumblebee-42-0" || hc::sessionIdFor(42, 3) != "bumblebee-42-3")
+        return fail(33, "sessionIdFor format");
     return 0;
 }
 
-// 가짜 curl: 인자를 무시하고 본문 + "\n" + 상태 코드를 출력한다(실제 curl -w "\n%{http_code}"와 같은 모양).
-std::string fakeCurl(const std::string& name, const std::string& body, const std::string& status, int exitCode = 0) {
+int parseSseTests() {
+    using hc::parseSseLine;
+    if (parseSseLine(": open") || parseSseLine("id: 3") || parseSseLine("") || parseSseLine("data: not json"))
+        return fail(40, "non-event line accepted");
+
+    auto e = parseSseLine(R"(data: {"event": "tool.started", "tool": "terminal", "preview": "ls -la", "seq": 0})");
+    if (!e || e->type != "tool.started" || e->tool != "terminal" || e->preview != "ls -la") return fail(41, "tool.started");
+    e = parseSseLine(R"(data: {"event": "tool.completed", "tool": "terminal", "error": true})");
+    if (!e || e->type != "tool.completed" || !e->isError) return fail(42, "tool.completed error flag");
+    e = parseSseLine(R"(data: {"event": "message.delta", "delta": "안녕"})");
+    if (!e || e->text != "안녕") return fail(43, "delta text");
+    e = parseSseLine(R"(data: {"event": "approval.request", "kind": "approval", "prompt_id": "p1", "execution_generation": 2,
+        "command": "rm -rf /x", "description": "recursive delete", "choices": ["once", "session", "always", "deny"]})");
+    if (!e || e->type != "approval.request" || e->promptId != "p1" || e->generation != 2 || e->command != "rm -rf /x" ||
+        e->description != "recursive delete" || e->choices.size() != 4)
+        return fail(44, "approval.request fields");
+    // 레거시 경로는 prompt_id 대신 request_id를 쓴다.
+    e = parseSseLine(R"(data: {"event": "approval.request", "request_id": "r9", "command": "x"})");
+    if (!e || e->promptId != "r9") return fail(45, "request_id fallback");
+    e = parseSseLine(R"(data: {"event": "clarify.request", "prompt_id": "c1", "execution_generation": 1,
+        "question": "어느 쪽?", "choices": ["A", "B"], "multi_select": false})");
+    if (!e || e->question != "어느 쪽?" || e->choices != std::vector<std::string>{"A", "B"} || e->multiSelect)
+        return fail(46, "clarify.request fields");
+    e = parseSseLine(R"(data: {"event": "run.failed", "error": "boom"})");
+    if (!e || e->error != "boom" || !e->terminal()) return fail(47, "run.failed");
+    for (const char* t : {"run.completed", "run.cancelled", "run.interrupted"}) {
+        e = parseSseLine(std::string("data: {\"event\": \"") + t + "\"}");
+        if (!e || !e->terminal()) return fail(48, std::string("terminal: ") + t);
+    }
+    e = parseSseLine(R"(data: {"event": "tool.started", "tool": "x"})");
+    if (e->terminal()) return fail(49, "tool event marked terminal");
+    return 0;
+}
+
+int progressTests() {
+    hc::Progress progress;
+    std::string view = progress.render(0);
+    if (!contains(view, "작업 중")) return fail(50, "initial view: " + view);
+
+    auto ev = [](const char* json) { return *hc::parseSseLine(std::string("data: ") + json); };
+    if (!progress.apply(ev(R"({"event":"tool.started","tool":"terminal","preview":"ls -la"})"))) return fail(51, "start not a change");
+    view = progress.render(5);
+    if (!contains(view, "terminal") || !contains(view, "ls -la") || !contains(view, "5초")) return fail(52, "running view: " + view);
+    progress.apply(ev(R"({"event":"tool.completed","tool":"terminal","error":false})"));
+    progress.apply(ev(R"({"event":"tool.started","tool":"read_file","preview":"a.cpp"})"));
+    progress.apply(ev(R"({"event":"tool.completed","tool":"read_file","error":true})"));
+    view = progress.render(9);
+    if (!contains(view, "✅") || !contains(view, "❌") || progress.toolCount() != 2) return fail(53, "states: " + view);
+    // delta는 표시를 바꾸지 않는다(최종 답은 따로 보낸다).
+    if (progress.apply(ev(R"({"event":"message.delta","delta":"x"})"))) return fail(54, "delta changed view");
+    // 승인 대기 상태가 보인다.
+    progress.apply(ev(R"({"event":"approval.request","prompt_id":"p","command":"rm"})"));
+    if (!contains(progress.render(10), "승인")) return fail(55, "approval phase not shown");
+    progress.apply(ev(R"({"event":"tool.started","tool":"terminal","preview":"rm"})"));
+    if (contains(progress.render(11), "승인 대기")) return fail(56, "approval phase not cleared");
+    // 단계가 많으면 앞부분을 접고 한도 안에 들어온다.
+    for (int i = 0; i < 40; ++i) {
+        progress.apply(ev(R"({"event":"tool.started","tool":"terminal","preview":"echo many"})"));
+        progress.apply(ev(R"({"event":"tool.completed","tool":"terminal"})"));
+    }
+    view = progress.render(60, "완료");
+    if (discordLength(view) > 1900 || !contains(view, "외 ") || !contains(view, "완료")) return fail(57, "collapsed view");
+    // 긴 preview와 백틱은 잘라내고 정리한다.
+    hc::Progress p2;
+    p2.apply(ev(R"({"event":"tool.started","tool":"terminal","preview":"echo `whoami` aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})"));
+    view = p2.render(1);
+    if (contains(view, "`whoami`") || discordLength(view) > 200) return fail(58, "preview sanitize: " + view);
+    return 0;
+}
+
+int buttonIdTests() {
+    const std::string id = hc::buttonId("a1b2", "session");
+    if (id.size() > 100) return fail(60, "custom_id too long");
+    auto parsed = hc::parseButtonId(id);
+    if (!parsed || parsed->first != "a1b2" || parsed->second != "session") return fail(61, "roundtrip");
+    if (hc::parseButtonId("other:1:2") || hc::parseButtonId("hermes:only")) return fail(62, "foreign id accepted");
+    return 0;
+}
+
+// 가짜 curl: 인자를 무시하고 지정한 내용을 출력한다.
+std::string fakeCurl(const std::string& name, const std::string& output, int exitCode = 0) {
     const auto path = std::filesystem::temp_directory_path() / ("hermeschat-" + name + ".sh");
     std::ofstream script(path);
-    script << "#!/bin/sh\ncat <<'JSON'\n" << body << "\nJSON\nprintf '%s' '" << status << "'\nexit " << exitCode << "\n";
+    script << "#!/bin/sh\ncat <<'OUT'\n" << output << "\nOUT\nexit " << exitCode << "\n";
     script.close();
     std::filesystem::permissions(path, std::filesystem::perms::owner_all);
     return path.string();
 }
 
-int askTests() {
-    using bumbleBee::hermesChat::ask;
-    const std::string body = R"({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"안녕하세요"}]}]})";
-    auto reply = ask("http://x", "k", "hi", "c", 5, fakeCurl("ok", body, "200"));
-    if (!reply.ok || reply.text != "안녕하세요") return fail(40, "200 reply not parsed: " + reply.text);
+int requestTests() {
+    hc::Api api{"http://x", "k", 5};
+    // 실제 curl -w "\n%{http_code}" 출력 모양: 본문 + 개행 + 상태 코드 (ProcessRunner가 끝에 개행을 붙인다)
+    api.curl = fakeCurl("ok", "{\"run_id\":\"run_1\"}\n202");
+    auto r = hc::request(api, "POST", "/v1/runs", "{}");
+    if (!r.ok || r.status != 202 || nlohmann::json::parse(r.body).value("run_id", "") != "run_1") return fail(70, "2xx: " + r.error);
 
-    reply = ask("http://x", "k", "hi", "c", 5, fakeCurl("401", R"({"error":"unauthorized"})", "401"));
-    if (reply.ok || reply.text.find("401") == std::string::npos) return fail(41, "HTTP status not reported: " + reply.text);
+    api.curl = fakeCurl("401", "{\"error\":\"unauthorized\"}\n401");
+    r = hc::request(api, "GET", "/v1/runs/x");
+    if (r.ok || r.status != 401 || !contains(r.error, "401")) return fail(71, "401 not reported: " + r.error);
 
-    reply = ask("http://x", "k", "hi", "c", 5, fakeCurl("timeout", "", "000", 28));
-    if (reply.ok || reply.text.find("시간 초과") == std::string::npos) return fail(42, "timeout not reported: " + reply.text);
+    api.curl = fakeCurl("timeout", "000", 28);
+    r = hc::request(api, "GET", "/v1/runs/x");
+    if (r.ok || !contains(r.error, "시간 초과")) return fail(72, "timeout not reported: " + r.error);
+
+    api.curl = fakeCurl("refused", "000", 7);
+    r = hc::request(api, "GET", "/v1/runs/x");
+    if (r.ok || !contains(r.error, "연결 실패")) return fail(73, "connect failure not reported: " + r.error);
+    return 0;
+}
+
+int streamEventsTests() {
+    hc::Api api{"http://x", "k", 5};
+    api.curl = fakeCurl("sse",
+        ": open\n\n"
+        "id: 0\ndata: {\"event\": \"tool.started\", \"tool\": \"terminal\", \"preview\": \"ls\"}\n\n"
+        "id: 1\ndata: {\"event\": \"tool.completed\", \"tool\": \"terminal\"}\n\n"
+        "id: 2\ndata: {\"event\": \"run.completed\"}\n\n"
+        "id: 3\ndata: {\"event\": \"tool.started\", \"tool\": \"after-terminal\"}");
+    std::vector<std::string> seen;
+    const int code = hc::streamEvents(api, "run_1", [&](const hc::RunEvent& e) {
+        seen.push_back(e.type);
+        return !e.terminal();  // 종료 이벤트에서 멈춘다
+    });
+    if (seen != std::vector<std::string>{"tool.started", "tool.completed", "run.completed"})
+        return fail(80, "stream events order/stop");
+    (void)code;
+    return 0;
+}
+
+int sessionStoreTests() {
+    const auto path = std::filesystem::temp_directory_path() / "hermeschat-sessions.json";
+    std::filesystem::remove(path);
+    {
+        hc::SessionStore store(path.string());
+        if (store.sessionId(42) != "bumblebee-42-0") return fail(90, "default generation");
+        if (store.rotate(42) != "bumblebee-42-1") return fail(91, "rotate");
+        if (store.sessionId(42) != "bumblebee-42-1") return fail(92, "rotated id not kept");
+        if (store.sessionId(7) != "bumblebee-7-0") return fail(93, "other channel affected");
+    }
+    // 재시작(새 인스턴스) 후에도 유지된다.
+    hc::SessionStore reloaded(path.string());
+    if (reloaded.sessionId(42) != "bumblebee-42-1") return fail(94, "generation not persisted");
+    // 깨진 파일은 기본값으로 시작한다.
+    { std::ofstream broken(path); broken << "{not json"; }
+    hc::SessionStore recovered(path.string());
+    if (recovered.sessionId(42) != "bumblebee-42-0") return fail(95, "broken file not tolerated");
+    std::filesystem::remove(path);
     return 0;
 }
 }
 
 int main() {
-    for (int (*test)() : {extractPromptTests, splitMessageTests, requestBodyTests, parseResponseTests, askTests}) {
+    for (int (*test)() : {extractPromptTests, splitMessageTests, composePromptTests, runBodyTests, parseSseTests,
+                          progressTests, buttonIdTests, requestTests, streamEventsTests, sessionStoreTests}) {
         if (const int r = test(); r != 0) return r;
     }
     return 0;

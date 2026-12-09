@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -24,6 +25,9 @@ struct ProcessResult {
 class ProcessRunner {
 public:
     static ProcessResult run(const ProcessSpec& spec);
+    /// @brief stdout을 줄 단위로 콜백한다. 콜백이 false를 반환하면 프로세스를 끝내고 돌아온다.
+    /// @return 종료 코드(중단했으면 -1)
+    static int runStreaming(const ProcessSpec& spec, const std::function<bool(const std::string&)>& onLine);
 };
 
 }

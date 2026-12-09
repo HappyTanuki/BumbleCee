@@ -86,70 +86,22 @@ std::vector<std::string> splitMessage(std::string_view text, std::size_t maxUnit
     return chunks;
 }
 
-std::string buildRequestBody(std::string_view prompt, std::string_view conversation) {
-    const nlohmann::json body = {
-        {"model", "hermes-agent"},
-        {"input", std::string(prompt)},
-        {"conversation", std::string(conversation)},
-        {"instructions", "Discord 채팅(BumbleBee 봇)으로 답한다. 간결하게 쓰고 Discord markdown을 사용한다."},
-        {"store", true},
-        {"stream", false},
-    };
-    return body.dump();
-}
-
-std::optional<std::string> parseResponseText(std::string_view body) {
-    const nlohmann::json json = nlohmann::json::parse(body, nullptr, false);
-    if (json.is_discarded() || !json.is_object() || !json.contains("output") || !json["output"].is_array())
-        return std::nullopt;
-
-    // 마지막 assistant message(commentary 제외)가 최종 답
-    const nlohmann::json* finalMessage = nullptr;
-    for (const auto& item : json["output"]) {
-        if (item.value("type", "") != "message" || item.value("role", "") != "assistant") continue;
-        if (item.value("phase", "") == "commentary") continue;
-        finalMessage = &item;
-    }
-    if (!finalMessage || !finalMessage->contains("content") || !(*finalMessage)["content"].is_array())
-        return std::nullopt;
-
-    std::string text;
-    for (const auto& part : (*finalMessage)["content"])
-        if (part.value("type", "") == "output_text") text += part.value("text", "");
-    if (trim(text).empty()) return std::nullopt;
-    return text;
-}
-
-Reply ask(const std::string& baseUrl, const std::string& apiKey, std::string_view prompt,
-          std::string_view conversation, int timeoutSeconds, const std::string& curlExecutable) {
-    // 셸을 거치지 않고 인자 배열로 curl 실행; 마지막 줄에 HTTP 상태 코드를 덧붙인다.
-    const ProcessResult result = ProcessRunner::run({
-        .executable = curlExecutable,
-        .arguments = {
-            "-sS", "--max-time", std::to_string(timeoutSeconds),
-            "-X", "POST", baseUrl + "/v1/responses",
-            "-H", "Authorization: Bearer " + apiKey,
-            "-H", "Content-Type: application/json",
-            "--data-binary", buildRequestBody(prompt, conversation),
-            "-w", "\n%{http_code}",
-        },
-    });
-    if (result.exitCode != 0) {
-        const std::string reason = result.exitCode == 28 ? "응답 시간 초과" : "연결 실패";
-        return {false, "Hermes " + reason + " (curl " + std::to_string(result.exitCode) + ")"};
-    }
-
-    // ProcessRunner는 줄마다 '\n'을 붙이므로 끝 개행을 걷어낸 뒤 마지막 줄(상태 코드)을 분리한다.
-    std::string output = result.standardOutput;
-    while (!output.empty() && (output.back() == '\n' || output.back() == '\r'))
-        output.pop_back();
-    const auto split = output.rfind('\n');
-    const std::string status = trim(split == std::string::npos ? output : output.substr(split + 1));
-    const std::string body = split == std::string::npos ? "" : output.substr(0, split);
-    if (status != "200") return {false, "Hermes 오류 (HTTP " + status + ")"};
-
-    if (auto text = parseResponseText(body)) return {true, *text};
-    return {false, "Hermes 응답을 해석하지 못했습니다"};
-}
+// ---- RED 스텁: 테스트가 실패하는지 확인하기 위한 빈 구현 ----
+std::string composePrompt(std::string_view, const std::vector<Attachment>&) { return {}; }
+std::string buildRunBody(std::string_view, std::string_view, std::string_view) { return "{}"; }
+std::string sessionIdFor(std::uint64_t, int) { return {}; }
+bool RunEvent::terminal() const { return false; }
+std::optional<RunEvent> parseSseLine(std::string_view) { return std::nullopt; }
+bool Progress::apply(const RunEvent&) { return false; }
+std::string Progress::render(std::int64_t, std::string_view) const { return {}; }
+std::string buttonId(std::string_view, std::string_view) { return {}; }
+std::optional<std::pair<std::string, std::string>> parseButtonId(std::string_view) { return std::nullopt; }
+HttpResult request(const Api&, std::string_view, std::string_view, std::string_view) { return {}; }
+int streamEvents(const Api&, std::string_view, const std::function<bool(const RunEvent&)>&) { return -1; }
+SessionStore::SessionStore(std::string p) : path(std::move(p)) {}
+std::string SessionStore::sessionId(std::uint64_t) { return {}; }
+std::string SessionStore::rotate(std::uint64_t) { return {}; }
+void SessionStore::load() {}
+void SessionStore::save() const {}
 
 }  // namespace bumbleBee::hermesChat
