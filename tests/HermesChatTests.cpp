@@ -192,6 +192,13 @@ int topicTextTests() {
     const auto bare = hc::dmTopicInstructions({}, "");
     if (contains(bare, "[[이전주제:") || !contains(bare, "[[새주제:")) return fail(178, "dm instructions empty");
     if (!contains(hc::topicSummaryPrompt(), "제목:")) return fail(179, "summary prompt format");
+    if (!contains(hc::topicSummaryPrompt(), "마지막 질문은 빼고") || contains(hc::topicSummaryPrompt(false), "마지막 질문은 빼고"))
+        return fail(180, "idle summary prompt must cover whole session");
+    // 보관 목록에는 원본 세션 ID와 원본을 읽는 방법이 들어간다.
+    if (!contains(instr, "(원본 s)") || !contains(instr, "session_search")) return fail(181, "archive lacks source log pointer");
+    const auto idle = hc::idleSeed({"A주제", "A요약", "sid-9", 1});
+    if (!contains(idle, "A요약") || !contains(idle, "sid-9") || !contains(idle, "session_search"))
+        return fail(182, "idle seed");
     return 0;
 }
 

@@ -58,7 +58,10 @@ struct TopicSummary {
 };
 TopicSummary parseTopicSummary(std::string_view text);
 /// @brief 주제를 보관할 때 이전 세션에 보내는 요약 요청
-std::string topicSummaryPrompt();
+/// @param excludeLast 주제 전환이면 true(마지막 질문은 새 주제), 유휴 교체면 false(전부 요약)
+std::string topicSummaryPrompt(bool excludeLast = true);
+/// @brief 유휴 교체 뒤 새 세션이 이어받을 맥락: 직전 세션 요약과 원본 위치
+std::string idleSeed(const TopicArchive& previous);
 /// @brief 새 세션이 이어받을 맥락: 전환 직전 질문·답과, 복귀한 주제의 요약
 std::string topicSeed(std::string_view question, std::string_view answer, const std::optional<TopicArchive>& resumed);
 /// @brief DM 지시문에 덧붙일 주제 관리 규칙·보관 목록·이어받은 맥락
