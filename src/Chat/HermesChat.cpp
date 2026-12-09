@@ -3,7 +3,12 @@
 #include <Utils/ProcessRunner.hpp>
 #include <dpp/nlohmann/json.hpp>
 
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <regex>
+#include <sstream>
 
 namespace bumbleBee::hermesChat {
 namespace {
@@ -86,22 +91,278 @@ std::vector<std::string> splitMessage(std::string_view text, std::size_t maxUnit
     return chunks;
 }
 
-// ---- RED 스텁: 테스트가 실패하는지 확인하기 위한 빈 구현 ----
-std::string composePrompt(std::string_view, const std::vector<Attachment>&) { return {}; }
-std::string buildRunBody(std::string_view, std::string_view, std::string_view) { return "{}"; }
-std::string sessionIdFor(std::uint64_t, int) { return {}; }
-bool RunEvent::terminal() const { return false; }
-std::optional<RunEvent> parseSseLine(std::string_view) { return std::nullopt; }
-bool Progress::apply(const RunEvent&) { return false; }
-std::string Progress::render(std::int64_t, std::string_view) const { return {}; }
-std::string buttonId(std::string_view, std::string_view) { return {}; }
-std::optional<std::pair<std::string, std::string>> parseButtonId(std::string_view) { return std::nullopt; }
-HttpResult request(const Api&, std::string_view, std::string_view, std::string_view) { return {}; }
-int streamEvents(const Api&, std::string_view, const std::function<bool(const RunEvent&)>&) { return -1; }
-SessionStore::SessionStore(std::string p) : path(std::move(p)) {}
-std::string SessionStore::sessionId(std::uint64_t) { return {}; }
-std::string SessionStore::rotate(std::uint64_t) { return {}; }
-void SessionStore::load() {}
-void SessionStore::save() const {}
+namespace {
+
+// JSON 값이 문자열이면 그대로, 아니면 빈 문자열
+std::string stringField(const nlohmann::json& json, const char* key) {
+    const auto it = json.find(key);
+    return (it != json.end() && it->is_string()) ? it->get<std::string>() : std::string();
+}
+
+std::string humanSize(std::uint64_t bytes) {
+    char buffer[32];
+    if (bytes >= 1024 * 1024)
+        std::snprintf(buffer, sizeof(buffer), "%.1f MB", bytes / (1024.0 * 1024.0));
+    else if (bytes >= 1024)
+        std::snprintf(buffer, sizeof(buffer), "%.1f KB", bytes / 1024.0);
+    else
+        std::snprintf(buffer, sizeof(buffer), "%llu B", static_cast<unsigned long long>(bytes));
+    return buffer;
+}
+
+std::string humanDuration(std::int64_t seconds) {
+    if (seconds < 60) return std::to_string(seconds) + "초";
+    return std::to_string(seconds / 60) + "분 " + std::to_string(seconds % 60) + "초";
+}
+
+// 진행 표시용 preview: 백틱·개행 제거, 코드포인트 기준 길이 제한
+std::string sanitizePreview(std::string_view preview, std::size_t maxCodepoints = 60) {
+    std::string out;
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < preview.size();) {
+        const std::size_t n = std::min(codepointBytes(static_cast<unsigned char>(preview[i])), preview.size() - i);
+        const char c = preview[i];
+        if (count == maxCodepoints) {
+            out += "…";
+            break;
+        }
+        if (c == '`') {
+            // 백틱은 버린다(코드 스팬을 깨뜨림)
+        } else if (c == '\n' || c == '\r' || c == '\t') {
+            out += ' ';
+            ++count;
+        } else {
+            out.append(preview.substr(i, n));
+            ++count;
+        }
+        i += n;
+    }
+    return trim(out);
+}
+
+}  // namespace
+
+std::string composePrompt(std::string_view text, const std::vector<Attachment>& attachments) {
+    std::string prompt = trim(text);
+    if (attachments.empty()) return prompt;
+    if (!prompt.empty()) prompt += "\n\n";
+    prompt += "[Discord 첨부 파일 — 필요하면 URL에서 직접 내려받아 확인]";
+    for (const auto& file : attachments) {
+        prompt += "\n- " + file.filename + " (" + (file.contentType.empty() ? "unknown" : file.contentType) + ", " +
+                  humanSize(file.size) + "): " + file.url;
+    }
+    return prompt;
+}
+
+std::string buildRunBody(std::string_view input, std::string_view sessionId, std::string_view instructions) {
+    const nlohmann::json body = {
+        {"input", std::string(input)},
+        {"session_id", std::string(sessionId)},
+        {"instructions", std::string(instructions)},
+    };
+    return body.dump();
+}
+
+std::string sessionIdFor(std::uint64_t channelId, int generation) {
+    return "bumblebee-" + std::to_string(channelId) + "-" + std::to_string(generation);
+}
+
+bool RunEvent::terminal() const {
+    return type == "run.completed" || type == "run.failed" || type == "run.cancelled" || type == "run.interrupted";
+}
+
+std::optional<RunEvent> parseSseLine(std::string_view line) {
+    constexpr std::string_view prefix = "data:";
+    if (line.substr(0, prefix.size()) != prefix) return std::nullopt;
+    const nlohmann::json json = nlohmann::json::parse(line.substr(prefix.size()), nullptr, false);
+    if (json.is_discarded() || !json.is_object()) return std::nullopt;
+
+    RunEvent event;
+    event.type = stringField(json, "event");
+    if (event.type.empty()) return std::nullopt;
+    event.tool = stringField(json, "tool");
+    event.preview = stringField(json, "preview");
+    event.text = stringField(json, "delta");
+    if (event.text.empty()) event.text = stringField(json, "text");
+    // tool.completed의 error는 bool, run.failed의 error는 문자열
+    if (const auto it = json.find("error"); it != json.end()) {
+        if (it->is_boolean()) event.isError = it->get<bool>();
+        else if (it->is_string()) event.error = it->get<std::string>();
+        else if (it->is_object()) event.error = stringField(*it, "message");
+    }
+    event.promptId = stringField(json, "prompt_id");
+    if (event.promptId.empty()) event.promptId = stringField(json, "request_id");
+    if (const auto it = json.find("execution_generation"); it != json.end() && it->is_number_integer())
+        event.generation = it->get<std::int64_t>();
+    event.command = stringField(json, "command");
+    event.description = stringField(json, "description");
+    event.question = stringField(json, "question");
+    if (const auto it = json.find("choices"); it != json.end() && it->is_array())
+        for (const auto& choice : *it)
+            if (choice.is_string()) event.choices.push_back(choice.get<std::string>());
+    if (const auto it = json.find("multi_select"); it != json.end() && it->is_boolean())
+        event.multiSelect = it->get<bool>();
+    return event;
+}
+
+bool Progress::apply(const RunEvent& event) {
+    if (event.type == "tool.started") {
+        steps.push_back({event.tool, sanitizePreview(event.preview)});
+        phase.clear();
+        return true;
+    }
+    if (event.type == "tool.completed" || event.type == "tool.failed") {
+        // 같은 도구의 가장 최근 실행 중 단계를 끝낸다.
+        for (auto it = steps.rbegin(); it != steps.rend(); ++it) {
+            if (it->state == Step::State::Running && (event.tool.empty() || it->tool == event.tool)) {
+                it->state = (event.isError || event.type == "tool.failed") ? Step::State::Failed : Step::State::Ok;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (event.type == "approval.request") { phase = "🔐 승인 대기 중"; return true; }
+    if (event.type == "clarify.request") { phase = "❓ 답변 대기 중"; return true; }
+    if (event.type == "run.queued") { phase = "⏸️ 앞선 작업이 끝나길 기다리는 중"; return true; }
+    if (event.type == "approval.responded" || event.type == "approval.settled" || event.type == "clarify.settled") {
+        const bool changed = !phase.empty();
+        phase.clear();
+        return changed;
+    }
+    return false;
+}
+
+std::string Progress::render(std::int64_t elapsedSeconds, std::string_view finished) const {
+    std::string view = finished.empty()
+        ? "⏳ 작업 중 · " + humanDuration(elapsedSeconds)
+        : std::string(finished) + " · 도구 " + std::to_string(steps.size()) + "개 · " + humanDuration(elapsedSeconds);
+    if (!phase.empty() && finished.empty()) view += "\n" + phase;
+
+    constexpr std::size_t maxShown = 10;
+    const std::size_t hidden = steps.size() > maxShown ? steps.size() - maxShown : 0;
+    if (hidden > 0) view += "\n… 외 " + std::to_string(hidden) + "개";
+    for (std::size_t i = hidden; i < steps.size(); ++i) {
+        const Step& step = steps[i];
+        const char* icon = step.state == Step::State::Running ? "🔄" : step.state == Step::State::Ok ? "✅" : "❌";
+        view += "\n" + std::string(icon) + " " + step.tool;
+        if (!step.preview.empty()) view += " `" + step.preview + "`";
+    }
+    return view;
+}
+
+std::string buttonId(std::string_view token, std::string_view choice) {
+    return "hermes:" + std::string(token) + ":" + std::string(choice);
+}
+
+std::optional<std::pair<std::string, std::string>> parseButtonId(std::string_view customId) {
+    constexpr std::string_view prefix = "hermes:";
+    if (customId.substr(0, prefix.size()) != prefix) return std::nullopt;
+    const std::string_view rest = customId.substr(prefix.size());
+    const auto colon = rest.find(':');
+    if (colon == std::string_view::npos || colon == 0 || colon + 1 >= rest.size()) return std::nullopt;
+    return std::make_pair(std::string(rest.substr(0, colon)), std::string(rest.substr(colon + 1)));
+}
+
+HttpResult request(const Api& api, std::string_view method, std::string_view path, std::string_view body) {
+    // 셸을 거치지 않고 인자 배열로 curl 실행; 마지막 줄에 HTTP 상태 코드를 덧붙인다.
+    std::vector<std::string> arguments{
+        "-sS", "--max-time", std::to_string(api.timeoutSeconds),
+        "-X", std::string(method), api.baseUrl + std::string(path),
+        "-H", "Authorization: Bearer " + api.apiKey,
+        "-H", "Content-Type: application/json",
+        "-w", "\n%{http_code}",
+    };
+    if (!body.empty()) {
+        arguments.push_back("--data-binary");
+        arguments.push_back(std::string(body));
+    }
+    const ProcessResult result = ProcessRunner::run({.executable = api.curl, .arguments = arguments});
+
+    HttpResult http;
+    if (result.exitCode != 0) {
+        const std::string reason = result.exitCode == 28 ? "응답 시간 초과" : "연결 실패";
+        http.error = "Hermes " + reason + " (curl " + std::to_string(result.exitCode) + ")";
+        return http;
+    }
+    // ProcessRunner는 줄마다 '\n'을 붙이므로 끝 개행을 걷어낸 뒤 마지막 줄(상태 코드)을 분리한다.
+    std::string output = result.standardOutput;
+    while (!output.empty() && (output.back() == '\n' || output.back() == '\r'))
+        output.pop_back();
+    const auto split = output.rfind('\n');
+    const std::string status = trim(split == std::string::npos ? output : output.substr(split + 1));
+    http.body = split == std::string::npos ? "" : output.substr(0, split);
+    try {
+        http.status = std::stoi(status);
+    } catch (...) {
+        http.status = 0;
+    }
+    http.ok = http.status >= 200 && http.status < 300;
+    if (!http.ok) {
+        http.error = "Hermes 오류 (HTTP " + status + ")";
+        const nlohmann::json json = nlohmann::json::parse(http.body, nullptr, false);
+        if (!json.is_discarded() && json.is_object() && json.contains("error")) {
+            const auto& error = json["error"];
+            const std::string message = error.is_string() ? error.get<std::string>()
+                                      : error.is_object() ? stringField(error, "message") : "";
+            if (!message.empty()) http.error += ": " + message;
+        }
+    }
+    return http;
+}
+
+int streamEvents(const Api& api, std::string_view runId, const std::function<bool(const RunEvent&)>& onEvent) {
+    return ProcessRunner::runStreaming(
+        {.executable = api.curl,
+         .arguments = {"-sS", "-N", "--max-time", std::to_string(api.timeoutSeconds),
+                       "-H", "Authorization: Bearer " + api.apiKey,
+                       api.baseUrl + "/v1/runs/" + std::string(runId) + "/events"}},
+        [&](const std::string& line) {
+            const auto event = parseSseLine(line);
+            return event ? onEvent(*event) : true;
+        });
+}
+
+SessionStore::SessionStore(std::string p) : path(std::move(p)) { load(); }
+
+std::string SessionStore::sessionId(std::uint64_t channelId) {
+    std::lock_guard lock(mutex);
+    const auto it = generations.find(channelId);
+    return sessionIdFor(channelId, it == generations.end() ? 0 : it->second);
+}
+
+std::string SessionStore::rotate(std::uint64_t channelId) {
+    std::lock_guard lock(mutex);
+    const int generation = ++generations[channelId];
+    save();
+    return sessionIdFor(channelId, generation);
+}
+
+void SessionStore::load() {
+    std::ifstream file(path);
+    if (!file) return;
+    const nlohmann::json json = nlohmann::json::parse(file, nullptr, false);
+    if (json.is_discarded() || !json.is_object()) return;  // 깨진 파일은 기본값으로 시작
+    for (const auto& [key, value] : json.items()) {
+        if (!value.is_number_integer()) continue;
+        try {
+            generations[std::stoull(key)] = value.get<int>();
+        } catch (...) {
+        }
+    }
+}
+
+void SessionStore::save() const {
+    nlohmann::json json = nlohmann::json::object();
+    for (const auto& [channel, generation] : generations)
+        json[std::to_string(channel)] = generation;
+    // 임시 파일에 쓰고 교체해 중간에 끊겨도 기존 파일을 지킨다.
+    const std::string temporary = path + ".tmp";
+    {
+        std::ofstream file(temporary, std::ios::trunc);
+        file << json.dump(2);
+    }
+    std::error_code ignored;
+    std::filesystem::rename(temporary, path, ignored);
+}
 
 }  // namespace bumbleBee::hermesChat

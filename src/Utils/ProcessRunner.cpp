@@ -27,8 +27,38 @@ std::vector<std::string> ProcessResult::outputLines() const {
     return lines;
 }
 
-int ProcessRunner::runStreaming(const ProcessSpec&, const std::function<bool(const std::string&)>&) {
-    return -2;  // RED: 미구현
+int ProcessRunner::runStreaming(const ProcessSpec& spec, const std::function<bool(const std::string&)>& onLine) {
+    namespace bp = boost::process;
+
+    bp::ipstream standardOutput;
+    bp::ipstream standardError;
+    bp::child process(
+        spec.executable.string(),
+        bp::args(spec.arguments),
+        bp::std_out > standardOutput,
+        bp::std_err > standardError
+    );
+    // stderr를 비우지 않으면 자식이 파이프에 막힐 수 있다.
+    std::string ignoredError;
+    std::thread errorReader(readAll, std::ref(standardError), std::ref(ignoredError));
+
+    bool stopped = false;
+    std::string line;
+    while (std::getline(standardOutput, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (!onLine(line)) {
+            stopped = true;
+            std::error_code ignored;
+            process.terminate(ignored);
+            break;
+        }
+    }
+    std::error_code ignored;
+    if (process.running(ignored))
+        process.wait(ignored);
+    errorReader.join();
+    return stopped ? -1 : process.exit_code();
 }
 
 ProcessResult ProcessRunner::run(const ProcessSpec& spec) {
