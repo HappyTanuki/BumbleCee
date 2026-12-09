@@ -11,6 +11,10 @@ std::string SettingsManager::YTDLP_CMD = "./yt-dlp";
 std::string SettingsManager::FFMPEG_CMD = "./ffmpeg";
 dpp::loglevel SettingsManager::LOGLEVEL = dpp::ll_debug;
 bool SettingsManager::REGISTER_COMMAND = false;
+std::string SettingsManager::HERMES_API_URL = "";
+std::string SettingsManager::HERMES_API_KEY = "";
+std::vector<std::string> SettingsManager::HERMES_ALLOWED_USERS = {};
+int SettingsManager::HERMES_TIMEOUT_SECONDS = 600;
 
 bool SettingsManager::validateToken() {
     nlohmann::json response;
@@ -81,6 +85,12 @@ bool SettingsManager::load() {
             LOGLEVEL = dpp::ll_info;
 
         REGISTER_COMMAND = configdocument["CLEAR_PREVIOUS_COMMAND"];
+
+        // Hermes 채팅 키는 선택 사항: 없을 때 type_error로 config 전체를 재작성하지 않도록 value() 사용
+        HERMES_API_URL = configdocument.value("HERMES_API_URL", std::string());
+        HERMES_API_KEY = configdocument.value("HERMES_API_KEY", std::string());
+        HERMES_ALLOWED_USERS = configdocument.value("HERMES_ALLOWED_USERS", std::vector<std::string>());
+        HERMES_TIMEOUT_SECONDS = configdocument.value("HERMES_TIMEOUT_SECONDS", 600);
     }
     catch (const nlohmann::json::type_error& e) {
         saveToFile();
@@ -122,6 +132,10 @@ void SettingsManager::saveToFile() {
     }
     
     configdocument["CLEAR_PREVIOUS_COMMAND"] = REGISTER_COMMAND;
+    configdocument["HERMES_API_URL"] = HERMES_API_URL;
+    configdocument["HERMES_API_KEY"] = HERMES_API_KEY;
+    configdocument["HERMES_ALLOWED_USERS"] = HERMES_ALLOWED_USERS;
+    configdocument["HERMES_TIMEOUT_SECONDS"] = HERMES_TIMEOUT_SECONDS;
 
     std::ofstream configFile("config.json");
     if (configFile.is_open()) {

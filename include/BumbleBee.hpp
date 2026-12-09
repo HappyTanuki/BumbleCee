@@ -38,6 +38,11 @@ public:
      * @param event const dpp::ready_t&
     **/
     void on_ready(const dpp::ready_t& event);
+    /**
+     * @brief 허용된 사용자가 봇을 멘션하거나 DM하면 Hermes에 묻고 답한다
+     * @param event const dpp::message_create_t&
+    **/
+    void on_message_create(const dpp::message_create_t& event);
 
     /// @brief DPP 기본 클러스터 객체
     std::shared_ptr<dpp::cluster> cluster;

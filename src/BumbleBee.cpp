@@ -4,6 +4,9 @@
 #include <Utils/VersionsCheckUtils.hpp>
 #include <Audio/MusicPlayManager.hpp>
 #include <Commands/BumbleBeeCommand.hpp>
+#include <Chat/HermesChat.hpp>
+#include <algorithm>
+#include <atomic>
 
 namespace bumbleBee{
 BumbleBee::BumbleBee() {
@@ -12,7 +15,8 @@ BumbleBee::BumbleBee() {
         exit(1);
     }
 
-    cluster = std::make_shared<dpp::cluster>(SettingsManager::getTOKEN());
+    // Hermes 채팅은 메시지 본문을 읽어야 하므로 MESSAGE_CONTENT intent 추가
+    cluster = std::make_shared<dpp::cluster>(SettingsManager::getTOKEN(), dpp::i_default_intents | dpp::i_message_content);
 
     cluster->on_log([](const dpp::log_t& event) {
 		if (event.severity >= SettingsManager::getLOGLEVEL()) {
@@ -21,6 +25,7 @@ BumbleBee::BumbleBee() {
 	});
     cluster->on_slashcommand([this](const dpp::slashcommand_t& event){on_slashcommand(event);});
     cluster->on_ready([this](const dpp::ready_t &event){on_ready(event);});
+    cluster->on_message_create([this](const dpp::message_create_t &event){on_message_create(event);});
 
     VersionsCheckUtils::validateYTDLPFFMPEGBinary(cluster);
     VersionsCheckUtils::updateytdlp(cluster);
@@ -37,6 +42,64 @@ void BumbleBee::on_slashcommand(const dpp::slashcommand_t &event) {
         }, event, command);
         t.detach();
     }
+}
+
+void BumbleBee::on_message_create(const dpp::message_create_t &event) {
+    const dpp::message& msg = event.msg;
+    if (msg.author.is_bot())
+        return;
+    if (SettingsManager::getHERMES_API_URL().empty() || SettingsManager::getHERMES_API_KEY().empty())
+        return;
+    const auto allowed = SettingsManager::getHERMES_ALLOWED_USERS();
+    if (std::find(allowed.begin(), allowed.end(), msg.author.id.str()) == allowed.end())
+        return;
+
+    const bool isDirectMessage = msg.guild_id.empty();
+    auto prompt = hermesChat::extractPrompt(msg.content, cluster->me.id, isDirectMessage);
+    if (!prompt)
+        return;
+
+    // Hermes 턴은 수 분 걸릴 수 있으므로 이벤트 스레드를 막지 않는다.
+    std::thread([cluster = cluster, msg, prompt = *prompt]() {
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        // typing 표시는 10초 뒤 꺼지므로 응답 전까지 갱신
+        std::thread typing([cluster, channel = msg.channel_id, done]() {
+            while (!done->load()) {
+                cluster->channel_typing(channel);
+                for (int i = 0; i < 80 && !done->load(); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        });
+
+        const std::string conversation = "bumblebee-discord-" + msg.channel_id.str();
+        cluster->log(dpp::ll_info, "Hermes chat request: user=" + msg.author.id.str() + " conversation=" + conversation);
+        const hermesChat::Reply reply = hermesChat::ask(SettingsManager::getHERMES_API_URL(), SettingsManager::getHERMES_API_KEY(),
+                                                        prompt, conversation, SettingsManager::getHERMES_TIMEOUT_SECONDS());
+        done->store(true);
+        typing.join();
+        if (!reply.ok)
+            cluster->log(dpp::ll_warning, "Hermes chat failed: " + reply.text);
+
+        auto chunks = hermesChat::splitMessage(reply.ok ? reply.text : "⚠️ " + reply.text);
+        // 순서 보장을 위해 이전 조각 전송 완료 후 다음 조각을 보낸다. 첫 조각만 원 메시지에 답장.
+        if (chunks.empty())
+            return;
+        auto send = std::make_shared<std::function<void(std::size_t)>>();
+        *send = [cluster, chunks = std::move(chunks), msg, send](std::size_t index) {
+            dpp::message out(msg.channel_id, chunks[index]);
+            if (index == 0)
+                out.set_reference(msg.id);
+            cluster->message_create(out, [cluster, send, index, count = chunks.size()](const dpp::confirmation_callback_t& result) {
+                if (result.is_error())
+                    cluster->log(dpp::ll_warning, "Hermes chat reply failed: " + result.get_error().message);
+                if (index + 1 < count)
+                    (*send)(index + 1);
+                else
+                    *send = nullptr;  // 마지막 조각: 자기 참조 순환 해제(실행 중인 *send 밖이라 안전)
+            });
+        };
+        (*send)(0);
+    }).detach();
 }
 
 void BumbleBee::on_ready(const dpp::ready_t &event) {

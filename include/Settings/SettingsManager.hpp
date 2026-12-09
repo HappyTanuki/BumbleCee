@@ -21,6 +21,14 @@ class SettingsManager {
     _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(dpp::loglevel, LOGLEVEL, LOGLEVEL)
     /// @brief 이전에 있던 명령을 지우고 등록할지 선택합니다.
     _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(bool, REGISTER_COMMAND, REGISTER_COMMAND)
+    /// @brief Hermes API 서버 주소(예: http://192.168.0.2:8642). URL·KEY가 비면 채팅 비활성
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, HERMES_API_URL, HERMES_API_URL)
+    /// @brief Hermes API_SERVER_KEY
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, HERMES_API_KEY, HERMES_API_KEY)
+    /// @brief Hermes 채팅을 쓸 수 있는 Discord 사용자 ID
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::vector<std::string>, HERMES_ALLOWED_USERS, HERMES_ALLOWED_USERS)
+    /// @brief Hermes 한 턴 최대 대기 시간(초)
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(int, HERMES_TIMEOUT_SECONDS, HERMES_TIMEOUT_SECONDS)
 public:
     /// @brief 설정 로드하기, 설정은 이 load()를 부르기 전까지는 적절하지 못한 값을 가지고 있음.
     /// @return 로드 성공 시 true, 실패 시 false 반환.
