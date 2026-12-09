@@ -7,6 +7,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -45,6 +46,7 @@ private:
         dpp::snowflake channel;
         std::chrono::steady_clock::time_point started;
         std::shared_ptr<hermesChat::Progress> progress;
+        std::optional<dpp::message> steered;  ///< 마지막으로 끼워 넣은 메시지(전달 못 한 steer를 다시 보낼 때 답장 대상)
     };
     struct PendingControl {
         std::string kind;  ///< approval | clarify
@@ -67,6 +69,9 @@ private:
     /// @brief Hermes 세션을 종료 상태로 표시한다. 기록은 남는다.
     void closeSession(const std::string& sessionId, const std::string& reason);
     bool busy(dpp::snowflake channel) const;
+    /// @brief 이 채널에 실행 중인 run이 있으면 메시지를 그 run에 바로 끼워 넣는다(📨).
+    /// @return 받아들여졌으면 true. run이 없거나 거절되면 false(호출자가 큐에 넣는다).
+    bool steer(const dpp::message& message, dpp::snowflake channel, const std::string& prompt);
     /// @brief Hermes가 응답하는지 확인한다. 꺼져 있으면 메시지에 💤 반응을 달고 false.
     bool reachable(const dpp::message& message);
     /// @brief 주제 전환 제안 버튼(DM: 새 대화, 서버: 새 스레드)을 올린다.

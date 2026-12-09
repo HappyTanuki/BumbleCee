@@ -189,7 +189,35 @@ void HermesDiscord::enqueue(const dpp::message& message, dpp::snowflake channel,
     cluster->message_add_reaction(message, "⏳");
 }
 
+bool HermesDiscord::steer(const dpp::message& message, dpp::snowflake channel, const std::string& prompt) {
+    std::string runId;
+    {
+        std::lock_guard lock(mutex);
+        if (switching.count(channel)) return false;
+        for (const auto& [id, run] : runs)
+            if (run.channel == channel) runId = id;
+    }
+    if (runId.empty()) return false;
+    const auto result =
+        hermesChat::request(api(), "POST", "/v1/runs/" + runId + "/steer", hermesChat::buildSteerBody(prompt));
+    if (!result.ok) {
+        // 막 끝나는 중이거나 아직 시작 전이면 409: 순서 큐로 넘긴다.
+        cluster->log(dpp::ll_info, "Hermes steer refused, queueing: run=" + runId + " status=" +
+                                       std::to_string(result.status));
+        return false;
+    }
+    {
+        std::lock_guard lock(mutex);
+        if (const auto it = runs.find(runId); it != runs.end()) it->second.steered = message;
+    }
+    cluster->log(dpp::ll_info, "Hermes steer: run=" + runId + " user=" + message.author.id.str());
+    cluster->message_add_reaction(message, "📨");
+    return true;
+}
+
 void HermesDiscord::startTurn(const dpp::message& message, const std::string& prompt) {
+    // 작업 중이면 끝날 때까지 기다리지 않고 지금 run에 바로 넣는다.
+    if (steer(message, message.channel_id, prompt)) return;
     enqueue(message, message.channel_id, [this, message, prompt]() {
         if (reachable(message)) runTurn(message, prompt, message.channel_id, true);
     });
@@ -305,33 +333,39 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt, dpp::snowf
     });
 
     // 스트림이 끊겼으면 상태를 폴링해 끝을 기다린다.
-    std::string runStatus, output, error = streamError;
+    hermesChat::RunStatus last;
     for (;;) {
         const auto polled = hermesChat::request(hermes, "GET", "/v1/runs/" + runId);
         if (polled.ok) {
-            const auto json = nlohmann::json::parse(polled.body, nullptr, false);
-            if (!json.is_discarded() && json.is_object()) {
-                runStatus = json.value("status", "");
-                if (json.contains("output") && json["output"].is_string()) output = json["output"].get<std::string>();
-                if (json.contains("error") && json["error"].is_string() && error.empty())
-                    error = json["error"].get<std::string>();
-                // 압축으로 이어 붙은 최신 세션을 기억해 둔다(세션 종료 시 이 ID를 닫는다).
-                if (json.contains("session_id") && json["session_id"].is_string())
-                    sessions.setTip(channel, json["session_id"].get<std::string>());
-            }
+            last = hermesChat::parseRunStatus(polled.body);
+            // 압축으로 이어 붙은 최신 세션을 기억해 둔다(세션 종료 시 이 ID를 닫는다).
+            if (!last.sessionId.empty()) sessions.setTip(channel, last.sessionId);
         }
-        const bool ended = runStatus == "completed" || runStatus == "failed" || runStatus == "cancelled" ||
-                           runStatus == "interrupted";
-        if (ended || !polled.ok || secondsSince(started) > hermes.timeoutSeconds) break;
+        if (last.ended() || !polled.ok || secondsSince(started) > hermes.timeoutSeconds) break;
         std::this_thread::sleep_for(std::chrono::seconds(3));
     }
+    const std::string& runStatus = last.status;
+    const std::string& output = last.output;
+    const std::string error = streamError.empty() ? last.error : streamError;
     streaming.store(false);
     ticker.join();
     expireControls(runId);
+    std::optional<dpp::message> steered;
     {
         std::lock_guard lock(mutex);
+        if (const auto it = runs.find(runId); it != runs.end()) steered = it->second.steered;
         runs.erase(runId);
     }
+    // 끝나기 직전에 받아 전달하지 못한 steer는 같은 채널의 다음 run으로 보낸다. 중지(/stop)했으면 버린다.
+    auto replaySteer = [&]() {
+        if (last.pendingSteer.empty() || runStatus == "cancelled") return;
+        const dpp::message from = steered.value_or(message);
+        const std::string text = last.pendingSteer;
+        cluster->log(dpp::ll_info, "Hermes steer replay: run=" + runId);
+        const std::uint64_t key = channel;
+        if (turns.push(key, [this, from, text, channel, reply]() { runTurn(from, text, channel, reply); }))
+            std::thread([this, key]() { turns.drain(key); }).detach();
+    };
     // 유휴 시계는 답이 끝난 때부터 다시 잰다.
     if (directMessage) sessions.touch(channel, epochSeconds());
 
@@ -346,7 +380,10 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt, dpp::snowf
     }
     cluster->log(dpp::ll_info, "Hermes run " + runId + " ended: " + (runStatus.empty() ? terminalType : runStatus));
 
-    if (runStatus != "completed" || output.empty()) return;
+    if (runStatus != "completed" || output.empty()) {
+        replaySteer();
+        return;
+    }
     const auto topic = hermesChat::extractTopicSplit(output);
     // DM 주제 전환: 답을 보내는 동안 온 다음 메시지가 새 세션을 기다리도록 먼저 표시한다.
     const bool dmSwitch = directMessage && (topic.title || topic.resume);
@@ -362,6 +399,7 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt, dpp::snowf
         switchTopic(channel, prompt, topic.text, topic.resume, model, provider);
     else if (topic.title && !directMessage)
         offerSplit(channel, false, *topic.title);
+    replaySteer();
 }
 
 void HermesDiscord::beginSwitch(dpp::snowflake channel) {
