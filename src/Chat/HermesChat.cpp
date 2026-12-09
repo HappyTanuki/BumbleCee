@@ -134,9 +134,13 @@ Reply ask(const std::string& baseUrl, const std::string& apiKey, std::string_vie
         return {false, "Hermes " + reason + " (curl " + std::to_string(result.exitCode) + ")"};
     }
 
-    const auto split = result.standardOutput.rfind('\n');
-    const std::string status = split == std::string::npos ? "" : trim(result.standardOutput.substr(split + 1));
-    const std::string body = split == std::string::npos ? result.standardOutput : result.standardOutput.substr(0, split);
+    // ProcessRunner는 줄마다 '\n'을 붙이므로 끝 개행을 걷어낸 뒤 마지막 줄(상태 코드)을 분리한다.
+    std::string output = result.standardOutput;
+    while (!output.empty() && (output.back() == '\n' || output.back() == '\r'))
+        output.pop_back();
+    const auto split = output.rfind('\n');
+    const std::string status = trim(split == std::string::npos ? output : output.substr(split + 1));
+    const std::string body = split == std::string::npos ? "" : output.substr(0, split);
     if (status != "200") return {false, "Hermes 오류 (HTTP " + status + ")"};
 
     if (auto text = parseResponseText(body)) return {true, *text};
