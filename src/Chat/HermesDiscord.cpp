@@ -179,10 +179,20 @@ bool HermesDiscord::reachable(const dpp::message& message) {
     return false;
 }
 
+void HermesDiscord::enqueue(const dpp::message& message, dpp::snowflake channel, std::function<void()> job) {
+    const std::uint64_t key = channel;
+    if (turns.push(key, std::move(job))) {
+        std::thread([this, key]() { turns.drain(key); }).detach();
+        return;
+    }
+    // 앞 답이 끝나면 차례로 처리한다는 표시
+    cluster->message_add_reaction(message, "⏳");
+}
+
 void HermesDiscord::startTurn(const dpp::message& message, const std::string& prompt) {
-    std::thread([this, message, prompt]() {
+    enqueue(message, message.channel_id, [this, message, prompt]() {
         if (reachable(message)) runTurn(message, prompt, message.channel_id, true);
-    }).detach();
+    });
 }
 
 void HermesDiscord::startThreadTurn(const dpp::message& message, const std::string& prompt, const std::string& title) {
@@ -202,7 +212,7 @@ void HermesDiscord::startThreadTurn(const dpp::message& message, const std::stri
                 }
                 dpp::snowflake thread = result.get<dpp::thread>().id;
                 sessions.addThread(thread);
-                std::thread([this, message, prompt, thread]() { runTurn(message, prompt, thread, false); }).detach();
+                enqueue(message, thread, [this, message, prompt, thread]() { runTurn(message, prompt, thread, false); });
             });
     }).detach();
 }

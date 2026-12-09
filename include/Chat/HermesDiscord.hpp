@@ -104,6 +104,9 @@ private:
         std::string title;
     };
     std::unordered_map<std::string, SplitOffer> splits;         ///< 버튼 토큰 → 주제 분리 제안
+    hermesChat::ChannelQueue turns;                              ///< 채널별 순서 큐(한 번에 한 run)
+    /// @brief 채널 큐에 넣고, 앞 작업이 있으면 ⏳ 반응을 단다.
+    void enqueue(const dpp::message& message, dpp::snowflake channel, std::function<void()> job);
     std::unordered_set<std::uint64_t> switching;                ///< 주제 전환 처리 중인 DM 채널
     std::atomic<std::uint64_t> nextToken{1};
 };
