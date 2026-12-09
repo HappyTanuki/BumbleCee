@@ -27,7 +27,9 @@ struct Reply {
 };
 
 /// @brief curl로 Hermes API를 동기 호출한다. 워커 스레드에서만 부른다.
+/// @param curlExecutable 테스트에서 가짜 curl로 바꿀 수 있다.
 Reply ask(const std::string& baseUrl, const std::string& apiKey, std::string_view prompt,
-          std::string_view conversation, int timeoutSeconds);
+          std::string_view conversation, int timeoutSeconds,
+          const std::string& curlExecutable = "/usr/bin/curl");
 
 }

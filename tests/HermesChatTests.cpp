@@ -2,6 +2,8 @@
 
 #include <dpp/nlohmann/json.hpp>
 
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -97,10 +99,34 @@ int parseResponseTests() {
     if (parseResponseText(R"({"error":{"message":"bad"}})")) return fail(33, "error body accepted");
     return 0;
 }
+
+// 가짜 curl: 인자를 무시하고 본문 + "\n" + 상태 코드를 출력한다(실제 curl -w "\n%{http_code}"와 같은 모양).
+std::string fakeCurl(const std::string& name, const std::string& body, const std::string& status, int exitCode = 0) {
+    const auto path = std::filesystem::temp_directory_path() / ("hermeschat-" + name + ".sh");
+    std::ofstream script(path);
+    script << "#!/bin/sh\ncat <<'JSON'\n" << body << "\nJSON\nprintf '%s' '" << status << "'\nexit " << exitCode << "\n";
+    script.close();
+    std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+    return path.string();
+}
+
+int askTests() {
+    using bumbleBee::hermesChat::ask;
+    const std::string body = R"({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"안녕하세요"}]}]})";
+    auto reply = ask("http://x", "k", "hi", "c", 5, fakeCurl("ok", body, "200"));
+    if (!reply.ok || reply.text != "안녕하세요") return fail(40, "200 reply not parsed: " + reply.text);
+
+    reply = ask("http://x", "k", "hi", "c", 5, fakeCurl("401", R"({"error":"unauthorized"})", "401"));
+    if (reply.ok || reply.text.find("401") == std::string::npos) return fail(41, "HTTP status not reported: " + reply.text);
+
+    reply = ask("http://x", "k", "hi", "c", 5, fakeCurl("timeout", "", "000", 28));
+    if (reply.ok || reply.text.find("시간 초과") == std::string::npos) return fail(42, "timeout not reported: " + reply.text);
+    return 0;
+}
 }
 
 int main() {
-    for (int (*test)() : {extractPromptTests, splitMessageTests, requestBodyTests, parseResponseTests}) {
+    for (int (*test)() : {extractPromptTests, splitMessageTests, requestBodyTests, parseResponseTests, askTests}) {
         if (const int r = test(); r != 0) return r;
     }
     return 0;

@@ -116,10 +116,10 @@ std::optional<std::string> parseResponseText(std::string_view body) {
 }
 
 Reply ask(const std::string& baseUrl, const std::string& apiKey, std::string_view prompt,
-          std::string_view conversation, int timeoutSeconds) {
+          std::string_view conversation, int timeoutSeconds, const std::string& curlExecutable) {
     // 셸을 거치지 않고 인자 배열로 curl 실행; 마지막 줄에 HTTP 상태 코드를 덧붙인다.
     const ProcessResult result = ProcessRunner::run({
-        .executable = "/usr/bin/curl",
+        .executable = curlExecutable,
         .arguments = {
             "-sS", "--max-time", std::to_string(timeoutSeconds),
             "-X", "POST", baseUrl + "/v1/responses",
