@@ -48,16 +48,20 @@ void BumbleBee::on_message_create(const dpp::message_create_t &event) {
     const dpp::message& msg = event.msg;
     if (msg.author.is_bot())
         return;
+    // 진단: 수신한 메시지와 걸러진 이유를 debug로 남긴다(본문은 길이만).
+    const std::string where = "author=" + msg.author.id.str() + " guild=" + msg.guild_id.str() +
+                              " channel=" + msg.channel_id.str() + " len=" + std::to_string(msg.content.size());
+    auto skip = [&](const std::string& reason) { cluster->log(dpp::ll_debug, "Hermes chat skip (" + reason + "): " + where); };
     if (SettingsManager::getHERMES_API_URL().empty() || SettingsManager::getHERMES_API_KEY().empty())
-        return;
+        return skip("not configured");
     const auto allowed = SettingsManager::getHERMES_ALLOWED_USERS();
     if (std::find(allowed.begin(), allowed.end(), msg.author.id.str()) == allowed.end())
-        return;
+        return skip("user not allowed");
 
     const bool isDirectMessage = msg.guild_id.empty();
     auto prompt = hermesChat::extractPrompt(msg.content, cluster->me.id, isDirectMessage);
     if (!prompt)
-        return;
+        return skip(std::string("not addressed, me=") + cluster->me.id.str());
 
     // Hermes 턴은 수 분 걸릴 수 있으므로 이벤트 스레드를 막지 않는다.
     std::thread([cluster = cluster, msg, prompt = *prompt]() {
