@@ -108,6 +108,58 @@ int runBodyTests() {
     if (json.value("instructions", "") != "지시") return fail(32, "instructions not set");
     if (hc::sessionIdFor(42, 0) != "bumblebee-42-0" || hc::sessionIdFor(42, 3) != "bumblebee-42-3")
         return fail(33, "sessionIdFor format");
+    // 모델을 비우면 Hermes 기본값을 쓰도록 키를 넣지 않는다.
+    if (json.contains("model") || json.contains("provider")) return fail(34, "empty model sent");
+    const auto routed = nlohmann::json::parse(hc::buildRunBody("q", "s", "i", "gpt-5.5", "openai-codex"));
+    if (routed.value("model", "") != "gpt-5.5" || routed.value("provider", "") != "openai-codex")
+        return fail(35, "model/provider not sent");
+    const auto modelOnly = nlohmann::json::parse(hc::buildRunBody("q", "s", "i", "claude-opus-5-5"));
+    if (modelOnly.value("model", "") != "claude-opus-5-5" || modelOnly.contains("provider"))
+        return fail(36, "model-only body");
+    return 0;
+}
+
+int topicSplitTests() {
+    using hc::extractTopicSplit;
+    auto r = extractTopicSplit("그냥 답입니다.");
+    if (r.text != "그냥 답입니다." || r.title) return fail(140, "plain answer changed");
+    r = extractTopicSplit("답 본문\n\n[[새주제: 라즈베리파이 NAS 구성]]");
+    if (r.text != "답 본문" || !r.title || *r.title != "라즈베리파이 NAS 구성") return fail(141, "marker not extracted");
+    // 뒤 공백·개행, 반각 콜론 변형도 받는다.
+    r = extractTopicSplit("본문\n[[새주제:GPU 드라이버]]  \n");
+    if (r.text != "본문" || !r.title || *r.title != "GPU 드라이버") return fail(142, "marker variant");
+    // 본문 중간 표시는 무시한다(마지막 줄만).
+    r = extractTopicSplit("[[새주제: 가짜]] 설명\n결론");
+    if (r.title || r.text != "[[새주제: 가짜]] 설명\n결론") return fail(143, "mid-text marker taken");
+    // 제목이 비면 표시만 지우고 제안하지 않는다.
+    r = extractTopicSplit("본문\n[[새주제:   ]]");
+    if (r.title || r.text != "본문") return fail(144, "empty title");
+    return 0;
+}
+
+int sessionTipTests() {
+    const auto path = std::filesystem::temp_directory_path() / "hermeschat-tip.json";
+    std::filesystem::remove(path);
+    constexpr std::int64_t T0 = 1'800'000'000;
+    {
+        hc::SessionStore store(path.string());
+        if (store.liveSessionId(42) != "bumblebee-42-0") return fail(150, "live id defaults to base");
+        store.setTip(42, "20261209_123456_abcd");
+        if (store.liveSessionId(42) != "20261209_123456_abcd") return fail(151, "tip not used");
+        // 요청은 계속 기준 ID로 보낸다(Hermes가 tip으로 이어 준다).
+        if (store.sessionId(42) != "bumblebee-42-0") return fail(152, "base id changed by tip");
+        store.touch(42, T0);
+        const auto previous = store.rotateIfIdle(42, T0 + 300, 300);
+        if (!previous || *previous != "20261209_123456_abcd") return fail(153, "idle rotate did not return tip");
+        if (store.liveSessionId(42) != "bumblebee-42-1") return fail(154, "tip survived rotate");
+        store.setTip(7, "tip-7");
+        store.rotate(7);
+        if (store.liveSessionId(7) != "bumblebee-7-1") return fail(155, "manual rotate kept tip");
+        store.setTip(9, "tip-9");
+    }
+    hc::SessionStore reloaded(path.string());
+    if (reloaded.liveSessionId(9) != "tip-9") return fail(156, "tip not persisted");
+    std::filesystem::remove(path);
     return 0;
 }
 
@@ -362,7 +414,8 @@ int idleSessionTests() {
 int main() {
     for (int (*test)() : {extractPromptTests, splitMessageTests, composePromptTests, runBodyTests, parseSseTests,
                           progressTests, buttonIdTests, requestTests, streamEventsTests, sessionStoreTests,
-                          threadNameTests, idleSessionTests, hermesAliveTests}) {
+                          threadNameTests, idleSessionTests, hermesAliveTests, topicSplitTests,
+                          sessionTipTests}) {
         if (const int r = test(); r != 0) return r;
     }
     return 0;

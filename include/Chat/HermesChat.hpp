@@ -31,8 +31,16 @@ struct Attachment {
 /// @brief 질문 본문 뒤에 첨부 목록(이름, 형식, 크기, URL)을 붙인다. 본문이 비어도 첨부가 있으면 질문이 된다.
 std::string composePrompt(std::string_view text, const std::vector<Attachment>& attachments);
 
-/// @brief `/v1/runs` 요청 본문. session_id로 서버측 세션을 이어간다.
-std::string buildRunBody(std::string_view input, std::string_view sessionId, std::string_view instructions);
+/// @brief `/v1/runs` 요청 본문. session_id로 서버측 세션을 이어간다. model·provider가 비면 Hermes 기본값을 쓴다.
+std::string buildRunBody(std::string_view input, std::string_view sessionId, std::string_view instructions,
+                         std::string_view model = "", std::string_view provider = "");
+
+/// @brief 답 끝의 주제 전환 표시 `[[새주제: 제목]]`를 떼어 낸다.
+struct TopicSplit {
+    std::string text;                 ///< 표시를 뺀 답
+    std::optional<std::string> title; ///< 새 주제 제목(스레드 이름 한도로 자름)
+};
+TopicSplit extractTopicSplit(std::string_view output);
 
 /// @brief 채널과 세대 번호로 Hermes session_id를 만든다. `/new`는 세대를 올린다.
 std::string sessionIdFor(std::uint64_t channelId, int generation);
@@ -115,14 +123,18 @@ class SessionStore {
 public:
     explicit SessionStore(std::string path);
     std::string sessionId(std::uint64_t channelId);
-    /// @brief 세대를 올려 새 세션 ID를 돌려준다. 유휴 활동 기록도 지운다.
+    /// @brief 세대를 올려 새 세션 ID를 돌려준다. 유휴 활동 기록·압축 tip도 지운다.
     std::string rotate(std::uint64_t channelId);
+    /// @brief Hermes가 압축으로 세션을 이어 붙였을 때 실제로 쓰는 최신 session_id를 기록한다.
+    void setTip(std::uint64_t channelId, const std::string& sessionId);
+    /// @brief 현재 세대의 실제 세션(압축 tip이 있으면 tip)
+    std::string liveSessionId(std::uint64_t channelId);
 
     /// @brief 대화 활동 시각(epoch 초)을 기록한다. 기록된 채널만 유휴 교체 대상이 된다.
     void touch(std::uint64_t channelId, std::int64_t now);
     /// @brief 마지막 활동 뒤 idleSeconds 이상 지난 채널 목록
     std::vector<std::uint64_t> idleChannels(std::int64_t now, std::int64_t idleSeconds) const;
-    /// @brief 유휴 상태면 세대를 올리고 이전 session_id를 돌려준다. 아니면 nullopt.
+    /// @brief 유휴 상태면 세대를 올리고 이전 실제 세션(tip 우선)을 돌려준다. 아니면 nullopt.
     std::optional<std::string> rotateIfIdle(std::uint64_t channelId, std::int64_t now, std::int64_t idleSeconds);
 
     /// @brief 봇이 연 대화 스레드를 기록한다. 이 스레드에서는 멘션 없이 대화한다.
@@ -137,6 +149,7 @@ private:
     std::unordered_map<std::uint64_t, int> generations;
     std::unordered_map<std::uint64_t, std::int64_t> lastActivity;  ///< 채널 → 마지막 활동(epoch 초)
     std::vector<std::uint64_t> threads;                             ///< 봇이 연 대화 스레드
+    std::unordered_map<std::uint64_t, std::string> tips;            ///< 채널 → 압축 후 최신 session_id
     mutable std::mutex mutex;
 };
 
