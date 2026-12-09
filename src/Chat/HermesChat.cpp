@@ -41,8 +41,12 @@ void pushChunk(std::vector<std::string>& chunks, std::string chunk) {
 }  // namespace
 
 std::optional<std::string> extractPrompt(std::string_view content, std::uint64_t botId, bool isDirectMessage,
-                                         const std::vector<std::uint64_t>&) {
-    const std::regex mention("<@!?" + std::to_string(botId) + ">");
+                                         const std::vector<std::uint64_t>& botRoleIds) {
+    // <@id>, <@!id>, 그리고 봇 역할 <@&roleId>
+    std::string pattern = "<@!?" + std::to_string(botId) + ">";
+    for (const std::uint64_t roleId : botRoleIds)
+        pattern += "|<@&" + std::to_string(roleId) + ">";
+    const std::regex mention(pattern);
     const std::string text(content);
     if (!isDirectMessage && !std::regex_search(text, mention)) return std::nullopt;
 

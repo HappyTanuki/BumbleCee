@@ -59,7 +59,14 @@ void BumbleBee::on_message_create(const dpp::message_create_t &event) {
         return skip("user not allowed");
 
     const bool isDirectMessage = msg.guild_id.empty();
-    auto prompt = hermesChat::extractPrompt(msg.content, cluster->me.id, isDirectMessage);
+    // 멘션된 역할 중 이 봇의 관리형 역할(자동완성이 사용자 대신 고르는 경우)
+    std::vector<std::uint64_t> botRoleIds;
+    for (const dpp::snowflake roleId : msg.mention_roles) {
+        const dpp::role* role = dpp::find_role(roleId);
+        if (role && role->is_managed() && role->bot_id == cluster->me.id)
+            botRoleIds.push_back(roleId);
+    }
+    auto prompt = hermesChat::extractPrompt(msg.content, cluster->me.id, isDirectMessage, botRoleIds);
     if (!prompt)
         return skip(std::string("not addressed, me=") + cluster->me.id.str());
 
