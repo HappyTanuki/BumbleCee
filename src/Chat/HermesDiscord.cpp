@@ -88,6 +88,7 @@ bool HermesDiscord::isBotThread(dpp::snowflake channel) { return sessions.isThre
 
 bool HermesDiscord::busy(dpp::snowflake channel) const {
     std::lock_guard lock(mutex);
+    if (switching.count(channel)) return true;
     for (const auto& [runId, run] : runs)
         if (run.channel == channel) return true;
     for (const auto& [token, control] : controls)
@@ -144,8 +145,10 @@ std::string HermesDiscord::instructionsFor(const dpp::message& message, dpp::sno
            "답변 텍스트는 BumbleBee가 자동으로 전달한다. 파일·이미지를 보내야 하거나, 나중에·정기적으로 먼저 메시지를 보내야 하면 "
            "bumblebee-discord 스킬의 send 스크립트로 이 채널(" + channel + ")에 보낸다. MEDIA: 경로는 Discord로 전달되지 않는다. "
            "이번 질문이 이 대화의 앞선 주제와 분명히 다른 새 주제라고 판단될 때만 답의 맨 마지막 줄에 "
-           "`[[새주제: 짧은 제목]]`을 붙인다. 이 줄은 사용자에게 보이지 않고 대화 분리 버튼으로 바뀐다. "
-           "첫 질문, 이어지는 질문, 애매한 경우에는 붙이지 않는다.";
+           "`[[새주제: 짧은 제목]]`을 붙인다. 이 줄은 사용자에게 보이지 않는다. "
+           "첫 질문, 이어지는 질문, 애매한 경우에는 붙이지 않는다." +
+           (message.guild_id.empty() ? hermesChat::dmTopicInstructions(sessions.topics(target), sessions.seed(target))
+                                     : std::string());
 }
 
 bool HermesDiscord::reachable(const dpp::message& message) {
@@ -191,6 +194,7 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt, dpp::snowf
 
     // DM: 유휴 시간이 지났으면(봇이 꺼져 있던 동안 포함) 새 세션으로 넘어간 뒤 활동을 기록한다.
     if (directMessage) {
+        waitSwitch(channel);
         rotateIfIdle(channel);
         sessions.touch(channel, epochSeconds());
     }
@@ -317,6 +321,9 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt, dpp::snowf
 
     if (runStatus != "completed" || output.empty()) return;
     const auto topic = hermesChat::extractTopicSplit(output);
+    // DM 주제 전환: 답을 보내는 동안 온 다음 메시지가 새 세션을 기다리도록 먼저 표시한다.
+    const bool dmSwitch = directMessage && (topic.title || topic.resume);
+    if (dmSwitch) beginSwitch(channel);
     auto chunks = hermesChat::splitMessage(topic.text);
     for (std::size_t i = 0; i < chunks.size(); ++i) {
         dpp::message out(channel, chunks[i]);
@@ -324,7 +331,82 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt, dpp::snowf
         // 순서를 지키기 위해 조각마다 전송 완료를 기다린다.
         if (!sendAndWait(*cluster, out)) cluster->log(dpp::ll_warning, "Hermes reply chunk failed");
     }
-    if (topic.title) offerSplit(channel, directMessage, *topic.title);
+    if (dmSwitch)
+        switchTopic(channel, prompt, topic.text, topic.resume, model, provider);
+    else if (topic.title && !directMessage)
+        offerSplit(channel, false, *topic.title);
+}
+
+void HermesDiscord::beginSwitch(dpp::snowflake channel) {
+    std::lock_guard lock(mutex);
+    switching.insert(channel);
+}
+
+void HermesDiscord::endSwitch(dpp::snowflake channel) {
+    std::lock_guard lock(mutex);
+    switching.erase(channel);
+}
+
+void HermesDiscord::waitSwitch(dpp::snowflake channel) {
+    for (int i = 0; i < 360; ++i) {
+        {
+            std::lock_guard lock(mutex);
+            if (!switching.count(channel)) return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+}
+
+std::optional<std::string> HermesDiscord::runQuiet(dpp::snowflake channel, const std::string& input,
+                                                   const std::string& model, const std::string& provider) {
+    const hermesChat::Api hermes = api();
+    const auto created = hermesChat::request(
+        hermes, "POST", "/v1/runs",
+        hermesChat::buildRunBody(input, sessions.sessionId(channel),
+                                 "BumbleBee 내부 요청이다. 도구를 쓰지 말고 요청한 형식으로만 답한다.", model, provider));
+    std::string runId;
+    if (created.ok) {
+        const auto json = nlohmann::json::parse(created.body, nullptr, false);
+        if (!json.is_discarded() && json.is_object()) runId = json.value("run_id", "");
+    }
+    if (runId.empty()) {
+        cluster->log(dpp::ll_warning, "Hermes quiet run start failed: " + created.error);
+        return std::nullopt;
+    }
+    const auto started = Clock::now();
+    while (secondsSince(started) < 300) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        const auto polled = hermesChat::request(hermes, "GET", "/v1/runs/" + runId);
+        if (!polled.ok) continue;
+        const auto json = nlohmann::json::parse(polled.body, nullptr, false);
+        if (json.is_discarded() || !json.is_object()) continue;
+        if (json.contains("session_id") && json["session_id"].is_string())
+            sessions.setTip(channel, json["session_id"].get<std::string>());
+        const std::string status = json.value("status", "");
+        if (status == "completed" && json.contains("output") && json["output"].is_string())
+            return json["output"].get<std::string>();
+        if (status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted") break;
+    }
+    cluster->log(dpp::ll_warning, "Hermes quiet run did not complete: " + runId);
+    return std::nullopt;
+}
+
+void HermesDiscord::switchTopic(dpp::snowflake channel, std::string prompt, std::string answer,
+                                std::optional<int> resume, std::string model, std::string provider) {
+    // 번호는 이번 답을 낼 때 보여 준 목록 기준이므로 현재 주제를 보관하기 전에 꺼낸다.
+    std::optional<hermesChat::TopicArchive> resumed;
+    if (resume) resumed = sessions.takeTopic(channel, *resume);
+    if (const auto summary = runQuiet(channel, hermesChat::topicSummaryPrompt(), model, provider)) {
+        const auto parsed = hermesChat::parseTopicSummary(*summary);
+        sessions.archiveTopic(channel, {parsed.title, parsed.summary, sessions.liveSessionId(channel), epochSeconds()});
+    }
+    const std::string previous = sessions.liveSessionId(channel);
+    const std::string next = sessions.rotate(channel);
+    sessions.setSeed(channel, hermesChat::topicSeed(prompt, answer, resumed));
+    cluster->log(dpp::ll_info, "Hermes DM topic " + std::string(resumed ? "resume" : "switch") + ": " + previous +
+                                   " -> " + next);
+    closeSession(previous, resumed ? "topic_resume" : "topic_switch");
+    endSwitch(channel);
 }
 
 void HermesDiscord::offerSplit(dpp::snowflake channel, bool directMessage, const std::string& title) {

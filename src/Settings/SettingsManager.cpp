@@ -20,7 +20,7 @@ std::string SettingsManager::HERMES_MODEL = "";
 std::string SettingsManager::HERMES_PROVIDER = "";
 std::string SettingsManager::HERMES_DM_MODEL = "";
 std::string SettingsManager::HERMES_DM_PROVIDER = "";
-int SettingsManager::HERMES_DM_IDLE_SECONDS = 0;
+int SettingsManager::HERMES_DM_IDLE_SECONDS = 300;
 
 bool SettingsManager::validateToken() {
     nlohmann::json response;
@@ -102,7 +102,7 @@ bool SettingsManager::load() {
         HERMES_PROVIDER = configdocument.value("HERMES_PROVIDER", std::string());
         HERMES_DM_MODEL = configdocument.value("HERMES_DM_MODEL", std::string());
         HERMES_DM_PROVIDER = configdocument.value("HERMES_DM_PROVIDER", std::string());
-        HERMES_DM_IDLE_SECONDS = configdocument.value("HERMES_DM_IDLE_SECONDS", 0);
+        HERMES_DM_IDLE_SECONDS = configdocument.value("HERMES_DM_IDLE_SECONDS", 300);
     }
     catch (const nlohmann::json::type_error& e) {
         saveToFile();

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace bumbleBee {
@@ -73,6 +74,16 @@ private:
     /// @return 주제 분리 버튼이면 처리하고 true
     bool onSplitButton(const dpp::button_click_t& event, const std::string& token, const std::string& choice);
     void splitToThread(dpp::snowflake from, const std::string& title, dpp::message offer);
+    /// @brief DM 주제 전환: 현재 세션을 압축 요약해 보관·종료하고, 이어받을 맥락과 함께 새 세션으로 넘긴다.
+    void switchTopic(dpp::snowflake channel, std::string prompt, std::string answer, std::optional<int> resume,
+                     std::string model, std::string provider);
+    /// @brief 화면에 보이지 않는 run을 보내고 끝날 때까지 기다려 출력을 돌려준다.
+    std::optional<std::string> runQuiet(dpp::snowflake channel, const std::string& input, const std::string& model,
+                                        const std::string& provider);
+    void beginSwitch(dpp::snowflake channel);
+    void endSwitch(dpp::snowflake channel);
+    /// @brief 주제 전환 처리가 끝날 때까지 기다린다(최대 3분).
+    void waitSwitch(dpp::snowflake channel);
     void showControl(const hermesChat::RunEvent& event, const std::string& runId, dpp::snowflake channel);
     void resolveControl(const std::string& token, const std::string& answer, const std::string& who);
     void expireControls(const std::string& runId);
@@ -91,6 +102,7 @@ private:
         std::string title;
     };
     std::unordered_map<std::string, SplitOffer> splits;         ///< 버튼 토큰 → 주제 분리 제안
+    std::unordered_set<std::uint64_t> switching;                ///< 주제 전환 처리 중인 DM 채널
     std::atomic<std::uint64_t> nextToken{1};
 };
 
