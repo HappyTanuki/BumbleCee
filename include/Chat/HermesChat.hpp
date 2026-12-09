@@ -103,6 +103,9 @@ struct HttpResult {
 /// @brief JSON HTTP 호출(셸 없이 curl 인자 배열). body가 비면 본문 없이 보낸다.
 HttpResult request(const Api& api, std::string_view method, std::string_view path, std::string_view body = "");
 
+/// @brief Hermes가 응답하는지 `GET /v1/health`로 확인한다. 꺼진 PC에 오래 매달리지 않게 전체 시간을 제한한다.
+bool hermesAlive(const Api& api, int timeoutSeconds = 5);
+
 /// @brief SSE 스트림을 줄 단위로 읽어 이벤트마다 콜백한다. 콜백이 false를 반환하면 중단한다.
 /// @return curl 종료 코드
 int streamEvents(const Api& api, std::string_view runId, const std::function<bool(const RunEvent&)>& onEvent);

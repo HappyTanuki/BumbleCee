@@ -2,6 +2,7 @@
 
 #include <dpp/nlohmann/json.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -220,6 +221,41 @@ int requestTests() {
     return 0;
 }
 
+// 가짜 curl: 받은 인자를 기록하고 지정한 내용을 출력한다.
+std::string recordingCurl(const std::string& name, const std::string& output, int exitCode,
+                          const std::filesystem::path& argsFile) {
+    const auto path = std::filesystem::temp_directory_path() / ("hermeschat-" + name + ".sh");
+    std::ofstream script(path);
+    script << "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" << argsFile.string() << "'\ncat <<'OUT'\n" << output
+           << "\nOUT\nexit " << exitCode << "\n";
+    script.close();
+    std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+    return path.string();
+}
+
+int hermesAliveTests() {
+    const auto argsFile = std::filesystem::temp_directory_path() / "hermeschat-alive-args.txt";
+    hc::Api api{"http://pc:8642", "k", 3600};
+    api.curl = recordingCurl("alive", "{\"status\": \"ok\"}\n200", 0, argsFile);
+    if (!hc::hermesAlive(api)) return fail(130, "healthy Hermes reported down");
+    std::ifstream in(argsFile);
+    std::vector<std::string> args;
+    for (std::string line; std::getline(in, line);) args.push_back(line);
+    if (std::find(args.begin(), args.end(), "http://pc:8642/v1/health") == args.end()) return fail(131, "health URL not used");
+    // 본 요청 제한 시간(3600초)이 아니라 짧은 제한 시간을 쓴다.
+    const auto maxTime = std::find(args.begin(), args.end(), "--max-time");
+    if (maxTime == args.end() || std::next(maxTime) == args.end() || *std::next(maxTime) != "5")
+        return fail(132, "health check not time-limited to 5s");
+    api.curl = fakeCurl("alive-refused", "000", 7);
+    if (hc::hermesAlive(api)) return fail(133, "refused connection reported alive");
+    api.curl = fakeCurl("alive-timeout", "000", 28);
+    if (hc::hermesAlive(api)) return fail(134, "timeout reported alive");
+    api.curl = fakeCurl("alive-503", "{\"error\":\"starting\"}\n503");
+    if (hc::hermesAlive(api)) return fail(135, "503 reported alive");
+    std::filesystem::remove(argsFile);
+    return 0;
+}
+
 int streamEventsTests() {
     hc::Api api{"http://x", "k", 5};
     api.curl = fakeCurl("sse",
@@ -326,7 +362,7 @@ int idleSessionTests() {
 int main() {
     for (int (*test)() : {extractPromptTests, splitMessageTests, composePromptTests, runBodyTests, parseSseTests,
                           progressTests, buttonIdTests, requestTests, streamEventsTests, sessionStoreTests,
-                          threadNameTests, idleSessionTests}) {
+                          threadNameTests, idleSessionTests, hermesAliveTests}) {
         if (const int r = test(); r != 0) return r;
     }
     return 0;
