@@ -230,6 +230,26 @@ int channelQueueTests() {
     return 0;
 }
 
+int steerTests() {
+    const auto body = nlohmann::json::parse(hc::buildSteerBody("방금 건 취소하고 \"A\"로 해 줘"), nullptr, false);
+    if (body.is_discarded() || body.value("text", "") != "방금 건 취소하고 \"A\"로 해 줘") return fail(200, "steer body text");
+
+    const auto done = hc::parseRunStatus(
+        R"({"status":"completed","output":"답","error":null,"session_id":"s2","pending_steer":"늦게 온 말"})");
+    if (done.status != "completed" || done.output != "답" || done.sessionId != "s2") return fail(201, "run status fields");
+    // 끝나기 직전에 받은 steer는 다음 run으로 다시 보내야 한다.
+    if (done.pendingSteer != "늦게 온 말") return fail(202, "pending steer");
+    if (!done.ended()) return fail(203, "completed must end");
+
+    const auto running = hc::parseRunStatus(R"({"status":"running","output":null,"error":null})");
+    if (running.ended() || !running.output.empty() || !running.pendingSteer.empty()) return fail(204, "running status");
+    for (const std::string s : {"failed", "cancelled", "interrupted"})
+        if (!hc::parseRunStatus(R"({"status":")" + s + R"(","error":"e"})").ended()) return fail(205, "terminal " + s);
+    if (hc::parseRunStatus(R"({"status":"failed","error":"boom"})").error != "boom") return fail(206, "error field");
+    if (!hc::parseRunStatus("not json").status.empty()) return fail(207, "garbage status");
+    return 0;
+}
+
 int sessionTipTests() {
     const auto path = std::filesystem::temp_directory_path() / "hermeschat-tip.json";
     std::filesystem::remove(path);
@@ -508,7 +528,7 @@ int main() {
     for (int (*test)() : {extractPromptTests, splitMessageTests, composePromptTests, runBodyTests, parseSseTests,
                           progressTests, buttonIdTests, requestTests, streamEventsTests, sessionStoreTests,
                           threadNameTests, idleSessionTests, hermesAliveTests, topicSplitTests,
-                          sessionTipTests, topicArchiveTests, topicTextTests, channelQueueTests}) {
+                          sessionTipTests, topicArchiveTests, topicTextTests, channelQueueTests, steerTests}) {
         if (const int r = test(); r != 0) return r;
     }
     return 0;

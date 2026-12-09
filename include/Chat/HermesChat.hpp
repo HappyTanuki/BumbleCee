@@ -35,6 +35,21 @@ std::string composePrompt(std::string_view text, const std::vector<Attachment>& 
 std::string buildRunBody(std::string_view input, std::string_view sessionId, std::string_view instructions,
                          std::string_view model = "", std::string_view provider = "");
 
+/// @brief `/v1/runs/{id}/steer` 요청 본문. 실행 중인 run에 사용자의 추가 메시지를 바로 끼워 넣는다.
+std::string buildSteerBody(std::string_view text);
+
+/// @brief `GET /v1/runs/{id}` 응답에서 BumbleBee가 쓰는 필드
+struct RunStatus {
+    std::string status;        ///< running, completed, failed, cancelled, interrupted (해석 실패면 빈 문자열)
+    std::string output;
+    std::string error;
+    std::string sessionId;     ///< 압축으로 이어 붙은 최신 세션
+    std::string pendingSteer;  ///< run이 끝나기 전에 전달되지 못한 steer 문장. 다음 run으로 다시 보낸다.
+
+    bool ended() const;
+};
+RunStatus parseRunStatus(std::string_view body);
+
 /// @brief 답 끝의 주제 전환 표시 `[[새주제: 제목]]`를 떼어 낸다.
 struct TopicSplit {
     std::string text;                 ///< 표시를 뺀 답

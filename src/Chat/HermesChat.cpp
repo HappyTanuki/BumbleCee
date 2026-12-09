@@ -167,6 +167,12 @@ std::string buildRunBody(std::string_view input, std::string_view sessionId, std
     return body.dump();
 }
 
+std::string buildSteerBody(std::string_view) { return "{}"; }
+
+bool RunStatus::ended() const { return false; }
+
+RunStatus parseRunStatus(std::string_view) { return {}; }
+
 TopicSplit extractTopicSplit(std::string_view output) {
     const std::string text = trim(output);
     const auto lineStart = text.rfind('\n');
