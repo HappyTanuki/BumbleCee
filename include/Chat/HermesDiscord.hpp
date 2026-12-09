@@ -68,6 +68,11 @@ private:
     bool busy(dpp::snowflake channel) const;
     /// @brief Hermes가 응답하는지 확인한다. 꺼져 있으면 메시지에 💤 반응을 달고 false.
     bool reachable(const dpp::message& message);
+    /// @brief 주제 전환 제안 버튼(DM: 새 대화, 서버: 새 스레드)을 올린다.
+    void offerSplit(dpp::snowflake channel, bool directMessage, const std::string& title);
+    /// @return 주제 분리 버튼이면 처리하고 true
+    bool onSplitButton(const dpp::button_click_t& event, const std::string& token, const std::string& choice);
+    void splitToThread(dpp::snowflake from, const std::string& title, dpp::message offer);
     void showControl(const hermesChat::RunEvent& event, const std::string& runId, dpp::snowflake channel);
     void resolveControl(const std::string& token, const std::string& answer, const std::string& who);
     void expireControls(const std::string& runId);
@@ -80,6 +85,12 @@ private:
     std::unordered_map<std::string, ActiveRun> runs;            ///< runId → 실행 중 run
     std::unordered_map<std::string, PendingControl> controls;   ///< 버튼 토큰 → 대기 중 승인/질문
     std::unordered_map<std::uint64_t, std::string> textClarify; ///< 채널 → 글로 답할 clarify 토큰
+    struct SplitOffer {
+        dpp::snowflake channel;
+        bool directMessage{false};
+        std::string title;
+    };
+    std::unordered_map<std::string, SplitOffer> splits;         ///< 버튼 토큰 → 주제 분리 제안
     std::atomic<std::uint64_t> nextToken{1};
 };
 

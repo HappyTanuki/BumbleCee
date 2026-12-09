@@ -12,9 +12,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// DM은 이 시간 동안 대화가 없으면 새 세션으로 넘어간다.
-constexpr std::int64_t IDLE_SECONDS = 300;
+// DM 유휴 교체 시간은 설정(HERMES_DM_IDLE_SECONDS, 0이면 끔)에서 읽는다.
 constexpr int IDLE_SWEEP_SECONDS = 30;
+
+std::int64_t idleSeconds() { return SettingsManager::getHERMES_DM_IDLE_SECONDS(); }
 
 std::int64_t epochSeconds() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
@@ -105,16 +106,16 @@ void HermesDiscord::closeSession(const std::string& sessionId, const std::string
 }
 
 void HermesDiscord::rotateIfIdle(dpp::snowflake channel) {
-    if (busy(channel)) return;
-    if (const auto previous = sessions.rotateIfIdle(channel, epochSeconds(), IDLE_SECONDS))
+    if (idleSeconds() <= 0 || busy(channel)) return;
+    if (const auto previous = sessions.rotateIfIdle(channel, epochSeconds(), idleSeconds()))
         closeSession(*previous, "idle_timeout");
 }
 
 void HermesDiscord::idleSweep() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(IDLE_SWEEP_SECONDS));
-        if (!enabled()) continue;
-        for (const std::uint64_t channel : sessions.idleChannels(epochSeconds(), IDLE_SECONDS))
+        if (!enabled() || idleSeconds() <= 0) continue;
+        for (const std::uint64_t channel : sessions.idleChannels(epochSeconds(), idleSeconds()))
             rotateIfIdle(channel);
     }
 }
@@ -141,7 +142,10 @@ std::string HermesDiscord::instructionsFor(const dpp::message& message, dpp::sno
            "현재 채널 ID: " + channel + kind +
            ", 사용자: " + message.author.username + " (" + message.author.id.str() + "). "
            "답변 텍스트는 BumbleBee가 자동으로 전달한다. 파일·이미지를 보내야 하거나, 나중에·정기적으로 먼저 메시지를 보내야 하면 "
-           "bumblebee-discord 스킬의 send 스크립트로 이 채널(" + channel + ")에 보낸다. MEDIA: 경로는 Discord로 전달되지 않는다.";
+           "bumblebee-discord 스킬의 send 스크립트로 이 채널(" + channel + ")에 보낸다. MEDIA: 경로는 Discord로 전달되지 않는다. "
+           "이번 질문이 이 대화의 앞선 주제와 분명히 다른 새 주제라고 판단될 때만 답의 맨 마지막 줄에 "
+           "`[[새주제: 짧은 제목]]`을 붙인다. 이 줄은 사용자에게 보이지 않고 대화 분리 버튼으로 바뀐다. "
+           "첫 질문, 이어지는 질문, 애매한 경우에는 붙이지 않는다.";
 }
 
 bool HermesDiscord::reachable(const dpp::message& message) {
@@ -202,9 +206,17 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt, dpp::snowf
     };
 
     const std::string sessionId = sessions.sessionId(channel);
-    cluster->log(dpp::ll_info, "Hermes run request: user=" + message.author.id.str() + " session=" + sessionId);
-    const auto created = hermesChat::request(hermes, "POST", "/v1/runs",
-                                             hermesChat::buildRunBody(prompt, sessionId, instructionsFor(message, channel)));
+    // DM 모델이 비어 있으면 전체 기본 모델을 따른다.
+    std::string model = SettingsManager::getHERMES_MODEL(), provider = SettingsManager::getHERMES_PROVIDER();
+    if (directMessage && !SettingsManager::getHERMES_DM_MODEL().empty()) {
+        model = SettingsManager::getHERMES_DM_MODEL();
+        provider = SettingsManager::getHERMES_DM_PROVIDER();
+    }
+    cluster->log(dpp::ll_info, "Hermes run request: user=" + message.author.id.str() + " session=" + sessionId +
+                                   (model.empty() ? "" : " model=" + model));
+    const auto created = hermesChat::request(
+        hermes, "POST", "/v1/runs",
+        hermesChat::buildRunBody(prompt, sessionId, instructionsFor(message, channel), model, provider));
     std::string runId;
     if (created.ok) {
         const auto json = nlohmann::json::parse(created.body, nullptr, false);
@@ -272,6 +284,9 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt, dpp::snowf
                 if (json.contains("output") && json["output"].is_string()) output = json["output"].get<std::string>();
                 if (json.contains("error") && json["error"].is_string() && error.empty())
                     error = json["error"].get<std::string>();
+                // 압축으로 이어 붙은 최신 세션을 기억해 둔다(세션 종료 시 이 ID를 닫는다).
+                if (json.contains("session_id") && json["session_id"].is_string())
+                    sessions.setTip(channel, json["session_id"].get<std::string>());
             }
         }
         const bool ended = runStatus == "completed" || runStatus == "failed" || runStatus == "cancelled" ||
@@ -301,13 +316,98 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt, dpp::snowf
     cluster->log(dpp::ll_info, "Hermes run " + runId + " ended: " + (runStatus.empty() ? terminalType : runStatus));
 
     if (runStatus != "completed" || output.empty()) return;
-    auto chunks = hermesChat::splitMessage(output);
+    const auto topic = hermesChat::extractTopicSplit(output);
+    auto chunks = hermesChat::splitMessage(topic.text);
     for (std::size_t i = 0; i < chunks.size(); ++i) {
         dpp::message out(channel, chunks[i]);
         if (i == 0 && reply) out.set_reference(message.id);
         // 순서를 지키기 위해 조각마다 전송 완료를 기다린다.
         if (!sendAndWait(*cluster, out)) cluster->log(dpp::ll_warning, "Hermes reply chunk failed");
     }
+    if (topic.title) offerSplit(channel, directMessage, *topic.title);
+}
+
+void HermesDiscord::offerSplit(dpp::snowflake channel, bool directMessage, const std::string& title) {
+    const std::string token = "s" + std::to_string(nextToken.fetch_add(1));
+    {
+        std::lock_guard lock(mutex);
+        splits[token] = {channel, directMessage, title};
+    }
+    const std::string action = directMessage ? "새 대화로 시작" : "새 스레드로 분리";
+    dpp::message offer(channel, "🔀 새 주제 같아요: **" + codeSafe(title, 200) + "**");
+    offer.add_component(dpp::component()
+        .add_component(dpp::component().set_type(dpp::cot_button).set_label(directMessage ? "🆕 " + action : "🧵 " + action)
+                           .set_style(dpp::cos_primary).set_id(hermesChat::buttonId(token, "split")))
+        .add_component(dpp::component().set_type(dpp::cot_button).set_label("그대로 계속")
+                           .set_style(dpp::cos_secondary).set_id(hermesChat::buttonId(token, "keep"))));
+    if (!sendAndWait(*cluster, offer)) cluster->log(dpp::ll_warning, "Hermes split offer failed");
+}
+
+bool HermesDiscord::onSplitButton(const dpp::button_click_t& event, const std::string& token, const std::string& choice) {
+    SplitOffer offer;
+    {
+        std::lock_guard lock(mutex);
+        const auto it = splits.find(token);
+        if (it == splits.end()) {
+            if (token.rfind('s', 0) != 0) return false;  // 승인/질문 버튼 토큰은 숫자다
+            event.reply(dpp::message("만료된 제안입니다.").set_flags(dpp::m_ephemeral));
+            return true;
+        }
+        offer = it->second;
+        splits.erase(it);
+    }
+    dpp::message updated = event.command.msg;
+    updated.components.clear();
+    if (choice != "split") {
+        updated.set_content(updated.content + "\n→ 그대로 계속");
+        event.reply(dpp::ir_update_message, updated);
+        return true;
+    }
+    if (offer.directMessage) {
+        dpp::snowflake channel = offer.channel;
+        const std::string previous = sessions.liveSessionId(channel);
+        const std::string next = sessions.rotate(channel);
+        updated.set_content(updated.content + "\n→ 🆕 새 대화 시작 (`" + next + "`)");
+        event.reply(dpp::ir_update_message, updated);
+        std::thread([this, previous]() { closeSession(previous, "topic_split"); }).detach();
+        return true;
+    }
+    updated.set_content(updated.content + "\n⏳ 스레드 만드는 중…");
+    event.reply(dpp::ir_update_message, updated);
+    std::thread([this, offer, updated]() { splitToThread(offer.channel, offer.title, updated); }).detach();
+    return true;
+}
+
+void HermesDiscord::splitToThread(dpp::snowflake from, const std::string& title, dpp::message offer) {
+    // 봇 스레드에서 분리하면 부모 채널에, 일반 채널(제자리 답변)이면 그 채널에 새 스레드를 연다.
+    dpp::snowflake parent = from;
+    if (sessions.isThread(from)) {
+        auto promise = std::make_shared<std::promise<dpp::snowflake>>();
+        auto future = promise->get_future();
+        cluster->channel_get(from, [promise](const dpp::confirmation_callback_t& result) {
+            promise->set_value(result.is_error() ? dpp::snowflake() : result.get<dpp::channel>().parent_id);
+        });
+        parent = future.wait_for(std::chrono::seconds(15)) == std::future_status::ready ? future.get() : dpp::snowflake();
+        if (parent.empty()) {
+            offer.set_content(offer.content + "\n⚠️ 부모 채널을 찾지 못했어요");
+            cluster->message_edit(offer);
+            return;
+        }
+    }
+    cluster->thread_create(title, parent, 1440, dpp::CHANNEL_PUBLIC_THREAD, true, 0,
+        [this, from, title, offer](const dpp::confirmation_callback_t& result) mutable {
+            if (result.is_error()) {
+                offer.set_content(offer.content + "\n⚠️ 스레드 생성 실패: " + result.get_error().message);
+                cluster->message_edit(offer);
+                return;
+            }
+            dpp::snowflake thread = result.get<dpp::thread>().id;
+            sessions.addThread(thread);
+            offer.set_content(offer.content + "\n→ 🧵 <#" + thread.str() + ">");
+            cluster->message_edit(offer);
+            cluster->message_create(dpp::message(thread, "↪️ <#" + from.str() + ">에서 분리한 주제: **" + codeSafe(title, 200) +
+                                                             "**\n여기서는 멘션 없이 이어서 말하면 됩니다."));
+        });
 }
 
 void HermesDiscord::showControl(const hermesChat::RunEvent& event, const std::string& runId, dpp::snowflake channel) {
@@ -430,6 +530,7 @@ bool HermesDiscord::onButton(const dpp::button_click_t& event) {
         return true;
     }
     const auto& [token, choice] = *parsed;
+    if (onSplitButton(event, token, choice)) return true;
     std::string answer = choice;
     {
         std::lock_guard lock(mutex);
@@ -468,7 +569,7 @@ bool HermesDiscord::onSlash(const dpp::slashcommand_t& event) {
     const dpp::snowflake channel = event.command.channel_id;
 
     if (name == "new") {
-        const std::string previous = sessions.sessionId(channel);
+        const std::string previous = sessions.liveSessionId(channel);
         const std::string sessionId = sessions.rotate(channel);
         event.reply("🆕 새 대화를 시작합니다. (`" + sessionId + "`)");
         std::thread([this, previous]() { closeSession(previous, "new_command"); }).detach();

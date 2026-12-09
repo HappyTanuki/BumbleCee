@@ -31,6 +31,14 @@ class SettingsManager {
     _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(int, HERMES_TIMEOUT_SECONDS, HERMES_TIMEOUT_SECONDS)
     /// @brief 채널별 Hermes 세션 세대(/new) 저장 파일
     _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, HERMES_STATE_PATH, HERMES_STATE_PATH)
+    /// @brief 서버·스레드 대화에 쓸 Hermes 모델/프로바이더. 비면 Hermes 기본값
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, HERMES_MODEL, HERMES_MODEL)
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, HERMES_PROVIDER, HERMES_PROVIDER)
+    /// @brief DM 대화에 쓸 모델/프로바이더. 비면 HERMES_MODEL/HERMES_PROVIDER를 따른다
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, HERMES_DM_MODEL, HERMES_DM_MODEL)
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, HERMES_DM_PROVIDER, HERMES_DM_PROVIDER)
+    /// @brief DM이 이 시간(초) 동안 조용하면 새 세션으로 넘긴다. 0이면 끔(한 세션을 이어 쓰고 압축만 함)
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(int, HERMES_DM_IDLE_SECONDS, HERMES_DM_IDLE_SECONDS)
 public:
     /// @brief 설정 로드하기, 설정은 이 load()를 부르기 전까지는 적절하지 못한 값을 가지고 있음.
     /// @return 로드 성공 시 true, 실패 시 false 반환.

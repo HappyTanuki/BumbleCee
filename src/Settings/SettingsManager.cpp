@@ -16,6 +16,11 @@ std::string SettingsManager::HERMES_API_KEY = "";
 std::vector<std::string> SettingsManager::HERMES_ALLOWED_USERS = {};
 int SettingsManager::HERMES_TIMEOUT_SECONDS = 3600;
 std::string SettingsManager::HERMES_STATE_PATH = "/state/hermes-sessions.json";
+std::string SettingsManager::HERMES_MODEL = "";
+std::string SettingsManager::HERMES_PROVIDER = "";
+std::string SettingsManager::HERMES_DM_MODEL = "";
+std::string SettingsManager::HERMES_DM_PROVIDER = "";
+int SettingsManager::HERMES_DM_IDLE_SECONDS = 0;
 
 bool SettingsManager::validateToken() {
     nlohmann::json response;
@@ -93,6 +98,11 @@ bool SettingsManager::load() {
         HERMES_ALLOWED_USERS = configdocument.value("HERMES_ALLOWED_USERS", std::vector<std::string>());
         HERMES_TIMEOUT_SECONDS = configdocument.value("HERMES_TIMEOUT_SECONDS", 3600);
         HERMES_STATE_PATH = configdocument.value("HERMES_STATE_PATH", std::string("/state/hermes-sessions.json"));
+        HERMES_MODEL = configdocument.value("HERMES_MODEL", std::string());
+        HERMES_PROVIDER = configdocument.value("HERMES_PROVIDER", std::string());
+        HERMES_DM_MODEL = configdocument.value("HERMES_DM_MODEL", std::string());
+        HERMES_DM_PROVIDER = configdocument.value("HERMES_DM_PROVIDER", std::string());
+        HERMES_DM_IDLE_SECONDS = configdocument.value("HERMES_DM_IDLE_SECONDS", 0);
     }
     catch (const nlohmann::json::type_error& e) {
         saveToFile();
@@ -139,6 +149,11 @@ void SettingsManager::saveToFile() {
     configdocument["HERMES_ALLOWED_USERS"] = HERMES_ALLOWED_USERS;
     configdocument["HERMES_TIMEOUT_SECONDS"] = HERMES_TIMEOUT_SECONDS;
     configdocument["HERMES_STATE_PATH"] = HERMES_STATE_PATH;
+    configdocument["HERMES_MODEL"] = HERMES_MODEL;
+    configdocument["HERMES_PROVIDER"] = HERMES_PROVIDER;
+    configdocument["HERMES_DM_MODEL"] = HERMES_DM_MODEL;
+    configdocument["HERMES_DM_PROVIDER"] = HERMES_DM_PROVIDER;
+    configdocument["HERMES_DM_IDLE_SECONDS"] = HERMES_DM_IDLE_SECONDS;
 
     std::ofstream configFile("config.json");
     if (configFile.is_open()) {
