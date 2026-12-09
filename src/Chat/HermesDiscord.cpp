@@ -144,25 +144,39 @@ std::string HermesDiscord::instructionsFor(const dpp::message& message, dpp::sno
            "bumblebee-discord 스킬의 send 스크립트로 이 채널(" + channel + ")에 보낸다. MEDIA: 경로는 Discord로 전달되지 않는다.";
 }
 
+bool HermesDiscord::reachable(const dpp::message& message) {
+    if (hermesChat::hermesAlive(api())) return true;
+    cluster->log(dpp::ll_info, "Hermes unreachable, reacting only: channel=" + message.channel_id.str());
+    cluster->message_add_reaction(message, "💤");
+    return false;
+}
+
 void HermesDiscord::startTurn(const dpp::message& message, const std::string& prompt) {
-    std::thread([this, message, prompt]() { runTurn(message, prompt, message.channel_id, true); }).detach();
+    std::thread([this, message, prompt]() {
+        if (reachable(message)) runTurn(message, prompt, message.channel_id, true);
+    }).detach();
 }
 
 void HermesDiscord::startThreadTurn(const dpp::message& message, const std::string& prompt, const std::string& title) {
-    cluster->thread_create_with_message(
-        title, message.channel_id, message.id, 1440, 0,
-        [this, message, prompt](const dpp::confirmation_callback_t& result) {
-            if (result.is_error()) {
-                // 이미 스레드 안이거나 권한이 없으면 제자리에서 답한다.
-                cluster->log(dpp::ll_warning, "Hermes thread create failed, answering in place: " +
-                                                  result.get_error().message);
-                startTurn(message, prompt);
-                return;
-            }
-            const dpp::snowflake thread = result.get<dpp::thread>().id;
-            sessions.addThread(thread);
-            std::thread([this, message, prompt, thread]() { runTurn(message, prompt, thread, false); }).detach();
-        });
+    std::thread([this, message, prompt, title]() {
+        // 꺼져 있으면 스레드도 열지 않는다.
+        if (!reachable(message)) return;
+        cluster->thread_create_with_message(
+            title, message.channel_id, message.id, 1440, 0,
+            [this, message, prompt](const dpp::confirmation_callback_t& result) {
+                if (result.is_error()) {
+                    // 이미 스레드 안이거나 권한이 없으면 제자리에서 답한다.
+                    cluster->log(dpp::ll_warning, "Hermes thread create failed, answering in place: " +
+                                                      result.get_error().message);
+                    std::thread([this, message, prompt]() { runTurn(message, prompt, message.channel_id, true); })
+                        .detach();
+                    return;
+                }
+                dpp::snowflake thread = result.get<dpp::thread>().id;
+                sessions.addThread(thread);
+                std::thread([this, message, prompt, thread]() { runTurn(message, prompt, thread, false); }).detach();
+            });
+    }).detach();
 }
 
 void HermesDiscord::runTurn(dpp::message message, std::string prompt, dpp::snowflake channel, bool reply) {

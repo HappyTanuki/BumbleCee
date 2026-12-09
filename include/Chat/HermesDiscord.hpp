@@ -66,6 +66,8 @@ private:
     /// @brief Hermes 세션을 종료 상태로 표시한다. 기록은 남는다.
     void closeSession(const std::string& sessionId, const std::string& reason);
     bool busy(dpp::snowflake channel) const;
+    /// @brief Hermes가 응답하는지 확인한다. 꺼져 있으면 메시지에 💤 반응을 달고 false.
+    bool reachable(const dpp::message& message);
     void showControl(const hermesChat::RunEvent& event, const std::string& runId, dpp::snowflake channel);
     void resolveControl(const std::string& token, const std::string& answer, const std::string& who);
     void expireControls(const std::string& runId);

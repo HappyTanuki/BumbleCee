@@ -311,6 +311,12 @@ HttpResult request(const Api& api, std::string_view method, std::string_view pat
     return http;
 }
 
+bool hermesAlive(const Api& api, int timeoutSeconds) {
+    Api quick = api;
+    quick.timeoutSeconds = timeoutSeconds;
+    return request(quick, "GET", "/v1/health").ok;
+}
+
 int streamEvents(const Api& api, std::string_view runId, const std::function<bool(const RunEvent&)>& onEvent) {
     return ProcessRunner::runStreaming(
         {.executable = api.curl,
