@@ -6,6 +6,7 @@
 #include <memory>
 #include <Commands/BumbleBeeCommand.hpp>
 #include <Chat/HermesDiscord.hpp>
+#include <Chat/GuestDiscord.hpp>
 
 namespace bumbleBee {
 /**
@@ -62,6 +63,8 @@ private:
     std::shared_ptr<MusicPlayManager> musicManager;
     /// @brief Hermes 대화 연결
     std::unique_ptr<HermesDiscord> hermes;
+    /// @brief 허용 목록 밖 사용자에게 로컬 Qwen으로 답한다
+    std::unique_ptr<GuestDiscord> guest;
 };
 }
 #endif

@@ -21,6 +21,13 @@ std::string SettingsManager::HERMES_PROVIDER = "";
 std::string SettingsManager::HERMES_DM_MODEL = "";
 std::string SettingsManager::HERMES_DM_PROVIDER = "";
 int SettingsManager::HERMES_DM_IDLE_SECONDS = 300;
+std::string SettingsManager::GUEST_LLM_URL = "";
+std::string SettingsManager::GUEST_LLM_API_KEY = "";
+std::string SettingsManager::GUEST_LLM_MODEL = "";
+std::string SettingsManager::GUEST_SEARCH_URL = "";
+std::string SettingsManager::GUEST_SYSTEM_PROMPT = "";
+int SettingsManager::GUEST_HISTORY_TURNS = 8;
+int SettingsManager::GUEST_TIMEOUT_SECONDS = 300;
 
 bool SettingsManager::validateToken() {
     nlohmann::json response;
@@ -103,6 +110,13 @@ bool SettingsManager::load() {
         HERMES_DM_MODEL = configdocument.value("HERMES_DM_MODEL", std::string());
         HERMES_DM_PROVIDER = configdocument.value("HERMES_DM_PROVIDER", std::string());
         HERMES_DM_IDLE_SECONDS = configdocument.value("HERMES_DM_IDLE_SECONDS", 300);
+        GUEST_LLM_URL = configdocument.value("GUEST_LLM_URL", std::string());
+        GUEST_LLM_API_KEY = configdocument.value("GUEST_LLM_API_KEY", std::string());
+        GUEST_LLM_MODEL = configdocument.value("GUEST_LLM_MODEL", std::string());
+        GUEST_SEARCH_URL = configdocument.value("GUEST_SEARCH_URL", std::string());
+        GUEST_SYSTEM_PROMPT = configdocument.value("GUEST_SYSTEM_PROMPT", std::string());
+        GUEST_HISTORY_TURNS = configdocument.value("GUEST_HISTORY_TURNS", 8);
+        GUEST_TIMEOUT_SECONDS = configdocument.value("GUEST_TIMEOUT_SECONDS", 300);
     }
     catch (const nlohmann::json::type_error& e) {
         saveToFile();
@@ -154,6 +168,13 @@ void SettingsManager::saveToFile() {
     configdocument["HERMES_DM_MODEL"] = HERMES_DM_MODEL;
     configdocument["HERMES_DM_PROVIDER"] = HERMES_DM_PROVIDER;
     configdocument["HERMES_DM_IDLE_SECONDS"] = HERMES_DM_IDLE_SECONDS;
+    configdocument["GUEST_LLM_URL"] = GUEST_LLM_URL;
+    configdocument["GUEST_LLM_API_KEY"] = GUEST_LLM_API_KEY;
+    configdocument["GUEST_LLM_MODEL"] = GUEST_LLM_MODEL;
+    configdocument["GUEST_SEARCH_URL"] = GUEST_SEARCH_URL;
+    configdocument["GUEST_SYSTEM_PROMPT"] = GUEST_SYSTEM_PROMPT;
+    configdocument["GUEST_HISTORY_TURNS"] = GUEST_HISTORY_TURNS;
+    configdocument["GUEST_TIMEOUT_SECONDS"] = GUEST_TIMEOUT_SECONDS;
 
     std::ofstream configFile("config.json");
     if (configFile.is_open()) {

@@ -39,6 +39,18 @@ class SettingsManager {
     _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, HERMES_DM_PROVIDER, HERMES_DM_PROVIDER)
     /// @brief DM이 이 시간(초) 동안 조용하면 새 세션으로 넘긴다. 0이면 끔(한 세션을 이어 쓰고 압축만 함)
     _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(int, HERMES_DM_IDLE_SECONDS, HERMES_DM_IDLE_SECONDS)
+    /// @brief 게스트(허용 목록 밖 사용자)용 로컬 llama-server 주소(예: http://192.168.0.2:8092). URL·KEY가 비면 게스트 대화 끔
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, GUEST_LLM_URL, GUEST_LLM_URL)
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, GUEST_LLM_API_KEY, GUEST_LLM_API_KEY)
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, GUEST_LLM_MODEL, GUEST_LLM_MODEL)
+    /// @brief web_search에 쓸 SearXNG 주소(예: http://searxng:8080). 비면 검색 끔
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, GUEST_SEARCH_URL, GUEST_SEARCH_URL)
+    /// @brief 게스트 봇 페르소나(기본 규칙 뒤에 붙는다). 비면 기본 규칙만
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, GUEST_SYSTEM_PROMPT, GUEST_SYSTEM_PROMPT)
+    /// @brief 대화별로 기억할 최근 질문·답 수
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(int, GUEST_HISTORY_TURNS, GUEST_HISTORY_TURNS)
+    /// @brief 모델 요청 한 번의 최대 대기 시간(초)
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(int, GUEST_TIMEOUT_SECONDS, GUEST_TIMEOUT_SECONDS)
 public:
     /// @brief 설정 로드하기, 설정은 이 load()를 부르기 전까지는 적절하지 못한 값을 가지고 있음.
     /// @return 로드 성공 시 true, 실패 시 false 반환.

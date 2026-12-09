@@ -26,6 +26,7 @@ BumbleBee::BumbleBee() {
     cluster->on_message_create([this](const dpp::message_create_t &event){on_message_create(event);});
     cluster->on_button_click([this](const dpp::button_click_t &event){on_button_click(event);});
     hermes = std::make_unique<HermesDiscord>(cluster);
+    guest = std::make_unique<GuestDiscord>(cluster);
 
     VersionsCheckUtils::validateYTDLPFFMPEGBinary(cluster);
     VersionsCheckUtils::updateytdlp(cluster);
@@ -54,14 +55,6 @@ void BumbleBee::on_message_create(const dpp::message_create_t &event) {
     const std::string where = "author=" + msg.author.id.str() + " guild=" + msg.guild_id.str() +
                               " channel=" + msg.channel_id.str() + " len=" + std::to_string(msg.content.size());
     auto skip = [&](const std::string& reason) { cluster->log(dpp::ll_debug, "Hermes chat skip (" + reason + "): " + where); };
-    if (!hermes->enabled())
-        return skip("not configured");
-    if (!hermes->allowed(msg.author.id))
-        return skip("user not allowed");
-    // 글로 답해야 하는 Hermes 질문이 걸려 있으면 이 메시지가 그 답이다.
-    if (hermes->answerPendingClarify(msg))
-        return;
-
     const bool isDirectMessage = msg.guild_id.empty();
     // 멘션된 역할 중 이 봇의 관리형 역할(자동완성이 사용자 대신 고르는 경우)
     std::vector<std::uint64_t> botRoleIds;
@@ -70,6 +63,22 @@ void BumbleBee::on_message_create(const dpp::message_create_t &event) {
         if (role && role->is_managed() && role->bot_id == cluster->me.id)
             botRoleIds.push_back(roleId);
     }
+    // 허용 목록 밖 사용자: Hermes 대신 로컬 Qwen이 DM·멘션에 답한다(서버에서는 항상 멘션 필요).
+    if (!hermes->allowed(msg.author.id)) {
+        if (!guest->enabled())
+            return skip("user not allowed");
+        const auto guestPrompt = hermesChat::extractPrompt(msg.content, cluster->me.id, isDirectMessage, botRoleIds);
+        if (!guestPrompt)
+            return skip("guest not addressed");
+        guest->start(msg, *guestPrompt);
+        return;
+    }
+    if (!hermes->enabled())
+        return skip("not configured");
+    // 글로 답해야 하는 Hermes 질문이 걸려 있으면 이 메시지가 그 답이다.
+    if (hermes->answerPendingClarify(msg))
+        return;
+
     // 봇이 연 대화 스레드에서는 DM처럼 멘션 없이 대화한다.
     const bool isBotThread = !isDirectMessage && hermes->isBotThread(msg.channel_id);
     const bool unaddressedOk = isDirectMessage || isBotThread;
