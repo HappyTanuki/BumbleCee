@@ -80,6 +80,8 @@ private:
     /// @brief 화면에 보이지 않는 run을 보내고 끝날 때까지 기다려 출력을 돌려준다.
     std::optional<std::string> runQuiet(dpp::snowflake channel, const std::string& input, const std::string& model,
                                         const std::string& provider);
+    /// @brief DM 모델/프로바이더(DM 전용이 비면 전체 설정)
+    std::pair<std::string, std::string> modelFor(bool directMessage) const;
     void beginSwitch(dpp::snowflake channel);
     void endSwitch(dpp::snowflake channel);
     /// @brief 주제 전환 처리가 끝날 때까지 기다린다(최대 3분).

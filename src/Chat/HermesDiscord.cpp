@@ -106,10 +106,31 @@ void HermesDiscord::closeSession(const std::string& sessionId, const std::string
         cluster->log(dpp::ll_warning, "Hermes session close failed: " + sessionId + ": " + result.error);
 }
 
+std::pair<std::string, std::string> HermesDiscord::modelFor(bool directMessage) const {
+    if (directMessage && !SettingsManager::getHERMES_DM_MODEL().empty())
+        return {SettingsManager::getHERMES_DM_MODEL(), SettingsManager::getHERMES_DM_PROVIDER()};
+    return {SettingsManager::getHERMES_MODEL(), SettingsManager::getHERMES_PROVIDER()};
+}
+
 void HermesDiscord::rotateIfIdle(dpp::snowflake channel) {
     if (idleSeconds() <= 0 || busy(channel)) return;
-    if (const auto previous = sessions.rotateIfIdle(channel, epochSeconds(), idleSeconds()))
+    const auto idle = sessions.idleChannels(epochSeconds(), idleSeconds());
+    if (std::find(idle.begin(), idle.end(), static_cast<std::uint64_t>(channel)) == idle.end()) return;
+    // 요약하는 동안 들어온 메시지는 새 세션을 기다린다.
+    beginSwitch(channel);
+    const auto [model, provider] = modelFor(true);
+    std::optional<hermesChat::TopicArchive> archived;
+    if (const auto summary = runQuiet(channel, hermesChat::topicSummaryPrompt(false), model, provider)) {
+        const auto parsed = hermesChat::parseTopicSummary(*summary);
+        archived = hermesChat::TopicArchive{parsed.title, parsed.summary, sessions.liveSessionId(channel), epochSeconds()};
+        sessions.archiveTopic(channel, *archived);
+    }
+    if (const auto previous = sessions.rotateIfIdle(channel, epochSeconds(), idleSeconds())) {
+        if (archived) sessions.setSeed(channel, hermesChat::idleSeed(*archived));
+        cluster->log(dpp::ll_info, "Hermes DM idle rotate: " + *previous + (archived ? " (archived)" : " (no summary)"));
         closeSession(*previous, "idle_timeout");
+    }
+    endSwitch(channel);
 }
 
 void HermesDiscord::idleSweep() {
@@ -211,11 +232,7 @@ void HermesDiscord::runTurn(dpp::message message, std::string prompt, dpp::snowf
 
     const std::string sessionId = sessions.sessionId(channel);
     // DM 모델이 비어 있으면 전체 기본 모델을 따른다.
-    std::string model = SettingsManager::getHERMES_MODEL(), provider = SettingsManager::getHERMES_PROVIDER();
-    if (directMessage && !SettingsManager::getHERMES_DM_MODEL().empty()) {
-        model = SettingsManager::getHERMES_DM_MODEL();
-        provider = SettingsManager::getHERMES_DM_PROVIDER();
-    }
+    const auto [model, provider] = modelFor(directMessage);
     cluster->log(dpp::ll_info, "Hermes run request: user=" + message.author.id.str() + " session=" + sessionId +
                                    (model.empty() ? "" : " model=" + model));
     const auto created = hermesChat::request(
