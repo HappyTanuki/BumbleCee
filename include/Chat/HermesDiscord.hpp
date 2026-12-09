@@ -1,0 +1,71 @@
+#pragma once
+
+#include <Chat/HermesChat.hpp>
+#include <dpp/dpp.h>
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace bumbleBee {
+
+/// @brief Discord ↔ Hermes 대화 연결. 진행 상황 메시지, 승인/질문 버튼, /new·/stop·/status를 맡는다.
+class HermesDiscord {
+public:
+    explicit HermesDiscord(std::shared_ptr<dpp::cluster> cluster);
+
+    /// @brief URL과 키가 설정돼 있는지
+    bool enabled() const;
+    bool allowed(dpp::snowflake user) const;
+
+    /// @brief 질문 하나를 Hermes run으로 보내고 진행·답변을 채널에 올린다(별도 스레드).
+    void startTurn(const dpp::message& message, const std::string& prompt);
+    /// @brief 이 채널에 글로 답해야 하는 질문(clarify)이 걸려 있으면 그 답으로 처리한다.
+    bool answerPendingClarify(const dpp::message& message);
+
+    /// @return Hermes 버튼이면 처리하고 true
+    bool onButton(const dpp::button_click_t& event);
+    /// @return Hermes 슬래시 명령이면 처리하고 true
+    bool onSlash(const dpp::slashcommand_t& event);
+    /// @brief 등록할 슬래시 명령(/new, /stop, /status)
+    std::vector<dpp::slashcommand> slashCommands() const;
+
+private:
+    struct ActiveRun {
+        std::string runId;
+        dpp::snowflake channel;
+        std::chrono::steady_clock::time_point started;
+        std::shared_ptr<hermesChat::Progress> progress;
+    };
+    struct PendingControl {
+        std::string kind;  ///< approval | clarify
+        std::string runId;
+        std::string promptId;
+        std::int64_t generation{0};
+        std::vector<std::string> choices;
+        dpp::snowflake channel;
+        dpp::snowflake messageId;
+        std::string text;  ///< 버튼 메시지 본문(결과 표시용)
+    };
+
+    void runTurn(dpp::message message, std::string prompt);
+    void showControl(const hermesChat::RunEvent& event, const std::string& runId, dpp::snowflake channel);
+    void resolveControl(const std::string& token, const std::string& answer, const std::string& who);
+    void expireControls(const std::string& runId);
+    std::string instructionsFor(const dpp::message& message) const;
+    hermesChat::Api api() const;
+
+    std::shared_ptr<dpp::cluster> cluster;
+    hermesChat::SessionStore sessions;
+    mutable std::mutex mutex;
+    std::unordered_map<std::string, ActiveRun> runs;            ///< runId → 실행 중 run
+    std::unordered_map<std::string, PendingControl> controls;   ///< 버튼 토큰 → 대기 중 승인/질문
+    std::unordered_map<std::uint64_t, std::string> textClarify; ///< 채널 → 글로 답할 clarify 토큰
+    std::atomic<std::uint64_t> nextToken{1};
+};
+
+}  // namespace bumbleBee

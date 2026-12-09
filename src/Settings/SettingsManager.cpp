@@ -14,7 +14,8 @@ bool SettingsManager::REGISTER_COMMAND = false;
 std::string SettingsManager::HERMES_API_URL = "";
 std::string SettingsManager::HERMES_API_KEY = "";
 std::vector<std::string> SettingsManager::HERMES_ALLOWED_USERS = {};
-int SettingsManager::HERMES_TIMEOUT_SECONDS = 600;
+int SettingsManager::HERMES_TIMEOUT_SECONDS = 3600;
+std::string SettingsManager::HERMES_STATE_PATH = "/state/hermes-sessions.json";
 
 bool SettingsManager::validateToken() {
     nlohmann::json response;
@@ -90,7 +91,8 @@ bool SettingsManager::load() {
         HERMES_API_URL = configdocument.value("HERMES_API_URL", std::string());
         HERMES_API_KEY = configdocument.value("HERMES_API_KEY", std::string());
         HERMES_ALLOWED_USERS = configdocument.value("HERMES_ALLOWED_USERS", std::vector<std::string>());
-        HERMES_TIMEOUT_SECONDS = configdocument.value("HERMES_TIMEOUT_SECONDS", 600);
+        HERMES_TIMEOUT_SECONDS = configdocument.value("HERMES_TIMEOUT_SECONDS", 3600);
+        HERMES_STATE_PATH = configdocument.value("HERMES_STATE_PATH", std::string("/state/hermes-sessions.json"));
     }
     catch (const nlohmann::json::type_error& e) {
         saveToFile();
@@ -136,6 +138,7 @@ void SettingsManager::saveToFile() {
     configdocument["HERMES_API_KEY"] = HERMES_API_KEY;
     configdocument["HERMES_ALLOWED_USERS"] = HERMES_ALLOWED_USERS;
     configdocument["HERMES_TIMEOUT_SECONDS"] = HERMES_TIMEOUT_SECONDS;
+    configdocument["HERMES_STATE_PATH"] = HERMES_STATE_PATH;
 
     std::ofstream configFile("config.json");
     if (configFile.is_open()) {

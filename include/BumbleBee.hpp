@@ -5,6 +5,7 @@
 #include <dpp/nlohmann/json.hpp>
 #include <memory>
 #include <Commands/BumbleBeeCommand.hpp>
+#include <Chat/HermesDiscord.hpp>
 
 namespace bumbleBee {
 /**
@@ -43,6 +44,11 @@ public:
      * @param event const dpp::message_create_t&
     **/
     void on_message_create(const dpp::message_create_t& event);
+    /**
+     * @brief Hermes 승인/질문 버튼
+     * @param event const dpp::button_click_t&
+    **/
+    void on_button_click(const dpp::button_click_t& event);
 
     /// @brief DPP 기본 클러스터 객체
     std::shared_ptr<dpp::cluster> cluster;
@@ -54,6 +60,8 @@ private:
     std::unordered_map<std::string, std::shared_ptr<commands::ICommand>> commands;
     /// @brief voiceclient 관련 event 처리기 <guild id, 각 길드별 MusicPlayManager 인스턴스>
     std::shared_ptr<MusicPlayManager> musicManager;
+    /// @brief Hermes 대화 연결
+    std::unique_ptr<HermesDiscord> hermes;
 };
 }
 #endif

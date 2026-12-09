@@ -29,6 +29,8 @@ class SettingsManager {
     _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::vector<std::string>, HERMES_ALLOWED_USERS, HERMES_ALLOWED_USERS)
     /// @brief Hermes 한 턴 최대 대기 시간(초)
     _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(int, HERMES_TIMEOUT_SECONDS, HERMES_TIMEOUT_SECONDS)
+    /// @brief 채널별 Hermes 세션 세대(/new) 저장 파일
+    _DECLARE_DEFAULT_ACCESSER_STATIC_VARIABLE(std::string, HERMES_STATE_PATH, HERMES_STATE_PATH)
 public:
     /// @brief 설정 로드하기, 설정은 이 load()를 부르기 전까지는 적절하지 못한 값을 가지고 있음.
     /// @return 로드 성공 시 true, 실패 시 false 반환.

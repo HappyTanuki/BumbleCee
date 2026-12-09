@@ -1,0 +1,427 @@
+#include <Chat/HermesDiscord.hpp>
+
+#include <Settings/SettingsManager.hpp>
+#include <dpp/nlohmann/json.hpp>
+
+#include <algorithm>
+#include <future>
+#include <thread>
+
+namespace bumbleBee {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+std::int64_t secondsSince(Clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - start).count();
+}
+
+// 메시지를 보내고 생성된 메시지(ID 포함)를 기다린다. 워커 스레드에서만 부른다.
+std::optional<dpp::message> sendAndWait(dpp::cluster& cluster, const dpp::message& message) {
+    auto promise = std::make_shared<std::promise<std::optional<dpp::message>>>();
+    auto future = promise->get_future();
+    cluster.message_create(message, [promise](const dpp::confirmation_callback_t& result) {
+        if (result.is_error())
+            promise->set_value(std::nullopt);
+        else
+            promise->set_value(result.get<dpp::message>());
+    });
+    if (future.wait_for(std::chrono::seconds(30)) != std::future_status::ready) return std::nullopt;
+    return future.get();
+}
+
+// 코드 블록 안에 넣을 텍스트: ``` 를 깨뜨리지 않게 바꾸고 길이를 제한한다.
+std::string codeSafe(std::string text, std::size_t maxBytes = 1200) {
+    for (std::size_t at = text.find("```"); at != std::string::npos; at = text.find("```", at))
+        text.replace(at, 3, "'''");
+    if (text.size() > maxBytes) {
+        // UTF-8 경계에서 자른다
+        std::size_t cut = maxBytes;
+        while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+        text = text.substr(0, cut) + "…";
+    }
+    return text;
+}
+
+std::string choiceLabel(const std::string& choice) {
+    if (choice == "once") return "한 번 허용";
+    if (choice == "session") return "이 세션 동안 허용";
+    if (choice == "always") return "항상 허용";
+    if (choice == "deny") return "거부";
+    return choice;
+}
+
+dpp::component_style choiceStyle(const std::string& choice) {
+    if (choice == "once") return dpp::cos_success;
+    if (choice == "deny") return dpp::cos_danger;
+    if (choice == "session") return dpp::cos_primary;
+    return dpp::cos_secondary;
+}
+
+// 버튼 라벨 한도(80자)
+std::string clampLabel(const std::string& label) {
+    if (label.size() <= 75) return label;
+    std::size_t cut = 75;
+    while (cut > 0 && (static_cast<unsigned char>(label[cut]) & 0xC0) == 0x80) --cut;
+    return label.substr(0, cut) + "…";
+}
+
+}  // namespace
+
+HermesDiscord::HermesDiscord(std::shared_ptr<dpp::cluster> cluster)
+    : cluster(std::move(cluster)), sessions(SettingsManager::getHERMES_STATE_PATH()) {}
+
+bool HermesDiscord::enabled() const {
+    return !SettingsManager::getHERMES_API_URL().empty() && !SettingsManager::getHERMES_API_KEY().empty();
+}
+
+bool HermesDiscord::allowed(dpp::snowflake user) const {
+    const auto users = SettingsManager::getHERMES_ALLOWED_USERS();
+    return std::find(users.begin(), users.end(), user.str()) != users.end();
+}
+
+hermesChat::Api HermesDiscord::api() const {
+    return {SettingsManager::getHERMES_API_URL(), SettingsManager::getHERMES_API_KEY(),
+            SettingsManager::getHERMES_TIMEOUT_SECONDS()};
+}
+
+std::string HermesDiscord::instructionsFor(const dpp::message& message) const {
+    const std::string channel = message.channel_id.str();
+    return "Discord 봇 '" + cluster->me.username + "'(BumbleBee)를 통한 대화다. 답은 Discord markdown으로 간결하게 쓴다. "
+           "현재 채널 ID: " + channel + (message.guild_id.empty() ? " (DM)" : "") +
+           ", 사용자: " + message.author.username + " (" + message.author.id.str() + "). "
+           "답변 텍스트는 BumbleBee가 자동으로 전달한다. 파일·이미지를 보내야 하거나, 나중에·정기적으로 먼저 메시지를 보내야 하면 "
+           "bumblebee-discord 스킬의 send 스크립트로 이 채널(" + channel + ")에 보낸다. MEDIA: 경로는 Discord로 전달되지 않는다.";
+}
+
+void HermesDiscord::startTurn(const dpp::message& message, const std::string& prompt) {
+    std::thread([this, message, prompt]() { runTurn(message, prompt); }).detach();
+}
+
+void HermesDiscord::runTurn(dpp::message message, std::string prompt) {
+    const hermesChat::Api hermes = api();
+    const dpp::snowflake channel = message.channel_id;
+    const auto started = Clock::now();
+    auto progress = std::make_shared<hermesChat::Progress>();
+
+    // 진행 상황 메시지(원 메시지에 답장)
+    dpp::message statusDraft(channel, progress->render(0));
+    statusDraft.set_reference(message.id);
+    auto status = sendAndWait(*cluster, statusDraft);
+    auto editStatus = [&](const std::string& text) {
+        if (!status) return;
+        status->set_content(text);
+        cluster->message_edit(*status);
+    };
+
+    const std::string sessionId = sessions.sessionId(channel);
+    cluster->log(dpp::ll_info, "Hermes run request: user=" + message.author.id.str() + " session=" + sessionId);
+    const auto created = hermesChat::request(hermes, "POST", "/v1/runs",
+                                             hermesChat::buildRunBody(prompt, sessionId, instructionsFor(message)));
+    std::string runId;
+    if (created.ok) {
+        const auto json = nlohmann::json::parse(created.body, nullptr, false);
+        if (!json.is_discarded() && json.is_object()) runId = json.value("run_id", "");
+    }
+    if (runId.empty()) {
+        const std::string error = created.ok ? "run_id 없음" : created.error;
+        cluster->log(dpp::ll_warning, "Hermes run start failed: " + error);
+        editStatus("⚠️ " + error);
+        return;
+    }
+    {
+        std::lock_guard lock(mutex);
+        runs[runId] = {runId, channel, started, progress};
+    }
+
+    // 진행 상황 메시지 갱신: 변화가 있거나 10초가 지나면 3초 간격으로 수정한다.
+    std::mutex progressMutex;
+    bool dirty = false;
+    std::atomic<bool> streaming{true};
+    std::thread ticker([&]() {
+        std::int64_t shownAt = 0;
+        while (streaming.load()) {
+            for (int i = 0; i < 30 && streaming.load(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!streaming.load()) break;
+            std::string view;
+            {
+                std::lock_guard lock(progressMutex);
+                const std::int64_t elapsed = secondsSince(started);
+                if (!dirty && elapsed - shownAt < 10) continue;
+                dirty = false;
+                shownAt = elapsed;
+                view = progress->render(elapsed);
+            }
+            editStatus(view);
+        }
+    });
+
+    std::string terminalType;
+    std::string streamError;
+    hermesChat::streamEvents(hermes, runId, [&](const hermesChat::RunEvent& event) {
+        {
+            std::lock_guard lock(progressMutex);
+            if (progress->apply(event)) dirty = true;
+        }
+        if (event.type == "approval.request" || event.type == "clarify.request")
+            showControl(event, runId, channel);
+        if (event.terminal()) {
+            terminalType = event.type;
+            streamError = event.error;
+            return false;
+        }
+        return true;
+    });
+
+    // 스트림이 끊겼으면 상태를 폴링해 끝을 기다린다.
+    std::string runStatus, output, error = streamError;
+    for (;;) {
+        const auto polled = hermesChat::request(hermes, "GET", "/v1/runs/" + runId);
+        if (polled.ok) {
+            const auto json = nlohmann::json::parse(polled.body, nullptr, false);
+            if (!json.is_discarded() && json.is_object()) {
+                runStatus = json.value("status", "");
+                if (json.contains("output") && json["output"].is_string()) output = json["output"].get<std::string>();
+                if (json.contains("error") && json["error"].is_string() && error.empty())
+                    error = json["error"].get<std::string>();
+            }
+        }
+        const bool ended = runStatus == "completed" || runStatus == "failed" || runStatus == "cancelled" ||
+                           runStatus == "interrupted";
+        if (ended || !polled.ok || secondsSince(started) > hermes.timeoutSeconds) break;
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+    streaming.store(false);
+    ticker.join();
+    expireControls(runId);
+    {
+        std::lock_guard lock(mutex);
+        runs.erase(runId);
+    }
+
+    const std::int64_t elapsed = secondsSince(started);
+    std::string finished = "✅ 완료";
+    if (runStatus == "cancelled") finished = "⏹️ 중지됨";
+    else if (runStatus == "interrupted") finished = "⚠️ 중단됨(Hermes 재시작)";
+    else if (runStatus != "completed") finished = "⚠️ 실패" + (error.empty() ? "" : ": " + codeSafe(error, 300));
+    {
+        std::lock_guard lock(progressMutex);
+        editStatus(progress->render(elapsed, finished));
+    }
+    cluster->log(dpp::ll_info, "Hermes run " + runId + " ended: " + (runStatus.empty() ? terminalType : runStatus));
+
+    if (runStatus != "completed" || output.empty()) return;
+    auto chunks = hermesChat::splitMessage(output);
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+        dpp::message out(channel, chunks[i]);
+        if (i == 0) out.set_reference(message.id);
+        // 순서를 지키기 위해 조각마다 전송 완료를 기다린다.
+        if (!sendAndWait(*cluster, out)) cluster->log(dpp::ll_warning, "Hermes reply chunk failed");
+    }
+}
+
+void HermesDiscord::showControl(const hermesChat::RunEvent& event, const std::string& runId, dpp::snowflake channel) {
+    const std::string token = std::to_string(nextToken.fetch_add(1));
+    PendingControl control{event.type == "approval.request" ? "approval" : "clarify", runId, event.promptId,
+                           event.generation, event.choices, channel, 0, ""};
+
+    dpp::message prompt(channel, "");
+    dpp::component row;
+    int buttons = 0;
+    auto addButton = [&](const std::string& label, const std::string& id, dpp::component_style style) {
+        if (buttons > 0 && buttons % 5 == 0) {
+            prompt.add_component(row);
+            row = dpp::component();
+        }
+        row.add_component(dpp::component().set_type(dpp::cot_button).set_label(clampLabel(label)).set_style(style).set_id(id));
+        ++buttons;
+    };
+
+    if (control.kind == "approval") {
+        control.text = "🔐 **승인 요청**" + (event.description.empty() ? "" : " — " + codeSafe(event.description, 300)) +
+                       "\n```\n" + codeSafe(event.command) + "\n```";
+        std::vector<std::string> choices = event.choices.empty() ? std::vector<std::string>{"once", "deny"} : event.choices;
+        control.choices = choices;
+        for (const auto& choice : choices) addButton(choiceLabel(choice), hermesChat::buttonId(token, choice), choiceStyle(choice));
+    } else {
+        control.text = "❓ **Hermes 질문**\n" + codeSafe(event.question, 1500);
+        const bool buttonChoices = !event.choices.empty() && !event.multiSelect && event.choices.size() <= 20;
+        if (buttonChoices)
+            for (std::size_t i = 0; i < event.choices.size(); ++i)
+                addButton(event.choices[i], hermesChat::buttonId(token, "c" + std::to_string(i)), dpp::cos_secondary);
+        control.text += buttonChoices ? "\n(버튼을 누르거나 이 채널에 글로 답하세요)" : "\n(이 채널에 글로 답하세요)";
+    }
+    if (buttons > 0) prompt.add_component(row);
+    prompt.set_content(control.text);
+
+    // 버튼이 보이기 전에 등록해 둔다(바로 눌러도 찾을 수 있게).
+    {
+        std::lock_guard lock(mutex);
+        if (control.kind == "clarify") textClarify[channel] = token;
+        controls[token] = control;
+    }
+    const auto sent = sendAndWait(*cluster, prompt);
+    if (!sent) return;
+    std::lock_guard lock(mutex);
+    if (const auto it = controls.find(token); it != controls.end()) it->second.messageId = sent->id;
+}
+
+void HermesDiscord::resolveControl(const std::string& token, const std::string& answer, const std::string& who) {
+    PendingControl control;
+    {
+        std::lock_guard lock(mutex);
+        const auto it = controls.find(token);
+        if (it == controls.end()) return;
+        control = it->second;
+        controls.erase(it);
+        if (const auto tc = textClarify.find(control.channel); tc != textClarify.end() && tc->second == token)
+            textClarify.erase(tc);
+    }
+    nlohmann::json body = {{"request_id", control.promptId}};
+    if (control.generation > 0) body["execution_generation"] = control.generation;
+    if (control.kind == "approval") body["choice"] = answer;
+    else body["answer"] = answer;
+
+    const auto result = hermesChat::request(api(), "POST", "/v1/runs/" + control.runId + "/" + control.kind, body.dump());
+    const std::string shown = control.kind == "approval" ? choiceLabel(answer) : answer;
+    std::string footer = "\n→ **" + codeSafe(shown, 200) + "** (" + who + ")";
+    if (!result.ok) footer += "\n⚠️ 전달 실패: " + result.error;
+    if (control.messageId) {
+        dpp::message edited(control.channel, control.text + footer);
+        edited.id = control.messageId;
+        cluster->message_edit(edited);
+    }
+    if (!result.ok) cluster->log(dpp::ll_warning, "Hermes control response failed: " + result.error);
+}
+
+void HermesDiscord::expireControls(const std::string& runId) {
+    std::vector<PendingControl> expired;
+    {
+        std::lock_guard lock(mutex);
+        for (auto it = controls.begin(); it != controls.end();) {
+            if (it->second.runId == runId) {
+                if (const auto tc = textClarify.find(it->second.channel); tc != textClarify.end() && tc->second == it->first)
+                    textClarify.erase(tc);
+                expired.push_back(it->second);
+                it = controls.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto& control : expired) {
+        if (!control.messageId) continue;
+        dpp::message edited(control.channel, control.text + "\n(만료됨)");
+        edited.id = control.messageId;
+        cluster->message_edit(edited);
+    }
+}
+
+bool HermesDiscord::answerPendingClarify(const dpp::message& message) {
+    std::string token;
+    {
+        std::lock_guard lock(mutex);
+        dpp::snowflake channel = message.channel_id;  // snowflake의 정수 변환은 non-const
+        const auto it = textClarify.find(channel);
+        if (it == textClarify.end()) return false;
+        token = it->second;
+    }
+    const std::string answer = message.content;
+    const std::string who = message.author.username;
+    std::thread([this, token, answer, who]() { resolveControl(token, answer, who); }).detach();
+    return true;
+}
+
+bool HermesDiscord::onButton(const dpp::button_click_t& event) {
+    const auto parsed = hermesChat::parseButtonId(event.custom_id);
+    if (!parsed) return false;
+    if (!allowed(event.command.usr.id)) {
+        event.reply(dpp::message("이 버튼은 허용된 사용자만 누를 수 있습니다.").set_flags(dpp::m_ephemeral));
+        return true;
+    }
+    const auto& [token, choice] = *parsed;
+    std::string answer = choice;
+    {
+        std::lock_guard lock(mutex);
+        const auto it = controls.find(token);
+        if (it == controls.end()) {
+            event.reply(dpp::message("이미 처리됐거나 만료된 요청입니다.").set_flags(dpp::m_ephemeral));
+            return true;
+        }
+        // clarify 버튼은 c<index> → 선택지 문자열
+        if (it->second.kind == "clarify" && choice.size() > 1 && choice[0] == 'c') {
+            try {
+                answer = it->second.choices.at(std::stoul(choice.substr(1)));
+            } catch (...) {
+                event.reply(dpp::message("잘못된 선택입니다.").set_flags(dpp::m_ephemeral));
+                return true;
+            }
+        }
+    }
+    // 3초 안에 응답해야 하므로 먼저 버튼을 비활성 상태로 바꾸고, 전달은 별도 스레드에서 한다.
+    dpp::message pending = event.command.msg;
+    pending.components.clear();
+    pending.set_content(pending.content + "\n⏳ 전달 중…");
+    event.reply(dpp::ir_update_message, pending);
+    const std::string who = event.command.usr.username;
+    std::thread([this, token = token, answer, who]() { resolveControl(token, answer, who); }).detach();
+    return true;
+}
+
+bool HermesDiscord::onSlash(const dpp::slashcommand_t& event) {
+    const std::string name = event.command.get_command_name();
+    if (name != "new" && name != "stop" && name != "status") return false;
+    if (!enabled() || !allowed(event.command.usr.id)) {
+        event.reply(dpp::message("Hermes 명령은 허용된 사용자만 쓸 수 있습니다.").set_flags(dpp::m_ephemeral));
+        return true;
+    }
+    const dpp::snowflake channel = event.command.channel_id;
+
+    if (name == "new") {
+        const std::string sessionId = sessions.rotate(channel);
+        event.reply("🆕 새 대화를 시작합니다. (`" + sessionId + "`)");
+        return true;
+    }
+
+    std::vector<std::string> active;
+    std::string statusText;
+    {
+        std::lock_guard lock(mutex);
+        for (const auto& [runId, run] : runs) {
+            if (run.channel != channel) continue;
+            active.push_back(runId);
+            statusText += "\n" + run.progress->render(secondsSince(run.started));
+        }
+    }
+    if (name == "status") {
+        std::string text = "💬 세션 `" + sessions.sessionId(channel) + "`";
+        text += active.empty() ? "\n진행 중인 작업 없음" : "\n진행 중 " + std::to_string(active.size()) + "개" + statusText;
+        event.reply(dpp::message(hermesChat::splitMessage(text).front()));
+        return true;
+    }
+    // stop
+    if (active.empty()) {
+        event.reply("진행 중인 작업이 없습니다.");
+        return true;
+    }
+    event.reply("⏹️ 중지 요청: " + std::to_string(active.size()) + "개");
+    const hermesChat::Api hermes = api();
+    std::thread([this, hermes, active]() {
+        for (const auto& runId : active) {
+            const auto result = hermesChat::request(hermes, "POST", "/v1/runs/" + runId + "/stop", "{}");
+            if (!result.ok) cluster->log(dpp::ll_warning, "Hermes stop failed: " + result.error);
+        }
+    }).detach();
+    return true;
+}
+
+std::vector<dpp::slashcommand> HermesDiscord::slashCommands() const {
+    return {
+        dpp::slashcommand("new", "Hermes와 새 대화를 시작합니다", cluster->me.id),
+        dpp::slashcommand("stop", "진행 중인 Hermes 작업을 중지합니다", cluster->me.id),
+        dpp::slashcommand("status", "Hermes 세션과 진행 상황을 봅니다", cluster->me.id),
+    };
+}
+
+}  // namespace bumbleBee
