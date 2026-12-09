@@ -167,11 +167,27 @@ std::string buildRunBody(std::string_view input, std::string_view sessionId, std
     return body.dump();
 }
 
-std::string buildSteerBody(std::string_view) { return "{}"; }
+std::string buildSteerBody(std::string_view text) { return nlohmann::json{{"text", std::string(text)}}.dump(); }
 
-bool RunStatus::ended() const { return false; }
+bool RunStatus::ended() const {
+    return status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted";
+}
 
-RunStatus parseRunStatus(std::string_view) { return {}; }
+RunStatus parseRunStatus(std::string_view body) {
+    RunStatus result;
+    const auto json = nlohmann::json::parse(body, nullptr, false);
+    if (json.is_discarded() || !json.is_object()) return result;
+    // null 필드(진행 중인 output·error)는 빈 문자열로 둔다.
+    auto text = [&](const char* key) {
+        return json.contains(key) && json[key].is_string() ? json[key].get<std::string>() : std::string();
+    };
+    result.status = text("status");
+    result.output = text("output");
+    result.error = text("error");
+    result.sessionId = text("session_id");
+    result.pendingSteer = text("pending_steer");
+    return result;
+}
 
 TopicSplit extractTopicSplit(std::string_view output) {
     const std::string text = trim(output);
