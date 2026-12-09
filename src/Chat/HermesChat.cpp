@@ -3,6 +3,7 @@
 #include <Utils/ProcessRunner.hpp>
 #include <dpp/nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -322,6 +323,23 @@ int streamEvents(const Api& api, std::string_view runId, const std::function<boo
         });
 }
 
+std::string threadName(std::string_view prompt) {
+    constexpr std::size_t LIMIT = 100;  // Discord 스레드 이름 한도(UTF-16 code unit)
+    std::string line = trim(prompt.substr(0, prompt.find('\n')));
+    if (line.empty()) return "Hermes 대화";
+    std::size_t units = 0, at = 0, keep = 0;
+    // 말줄임표(1 unit) 자리를 남겨 두고 자를 위치를 찾는다.
+    while (at < line.size()) {
+        const std::size_t bytes = codepointBytes(static_cast<unsigned char>(line[at]));
+        const std::size_t width = bytes == 4 ? 2 : 1;
+        if (units + width > LIMIT - 1 && keep == 0) keep = at;
+        units += width;
+        at += bytes;
+    }
+    if (units <= LIMIT) return line;
+    return trim(std::string_view(line).substr(0, keep)) + "…";
+}
+
 SessionStore::SessionStore(std::string p) : path(std::move(p)) { load(); }
 
 std::string SessionStore::sessionId(std::uint64_t channelId) {
@@ -333,8 +351,48 @@ std::string SessionStore::sessionId(std::uint64_t channelId) {
 std::string SessionStore::rotate(std::uint64_t channelId) {
     std::lock_guard lock(mutex);
     const int generation = ++generations[channelId];
+    lastActivity.erase(channelId);
     save();
     return sessionIdFor(channelId, generation);
+}
+
+void SessionStore::touch(std::uint64_t channelId, std::int64_t now) {
+    std::lock_guard lock(mutex);
+    lastActivity[channelId] = now;
+    save();
+}
+
+std::vector<std::uint64_t> SessionStore::idleChannels(std::int64_t now, std::int64_t idleSeconds) const {
+    std::lock_guard lock(mutex);
+    std::vector<std::uint64_t> idle;
+    for (const auto& [channel, at] : lastActivity)
+        if (now - at >= idleSeconds) idle.push_back(channel);
+    return idle;
+}
+
+std::optional<std::string> SessionStore::rotateIfIdle(std::uint64_t channelId, std::int64_t now,
+                                                      std::int64_t idleSeconds) {
+    std::lock_guard lock(mutex);
+    const auto it = lastActivity.find(channelId);
+    if (it == lastActivity.end() || now - it->second < idleSeconds) return std::nullopt;
+    lastActivity.erase(it);
+    int& generation = generations[channelId];
+    std::string previous = sessionIdFor(channelId, generation);
+    ++generation;
+    save();
+    return previous;
+}
+
+void SessionStore::addThread(std::uint64_t threadId) {
+    std::lock_guard lock(mutex);
+    if (std::find(threads.begin(), threads.end(), threadId) != threads.end()) return;
+    threads.push_back(threadId);
+    save();
+}
+
+bool SessionStore::isThread(std::uint64_t threadId) const {
+    std::lock_guard lock(mutex);
+    return std::find(threads.begin(), threads.end(), threadId) != threads.end();
 }
 
 void SessionStore::load() {
@@ -342,19 +400,36 @@ void SessionStore::load() {
     if (!file) return;
     const nlohmann::json json = nlohmann::json::parse(file, nullptr, false);
     if (json.is_discarded() || !json.is_object()) return;  // 깨진 파일은 기본값으로 시작
-    for (const auto& [key, value] : json.items()) {
-        if (!value.is_number_integer()) continue;
-        try {
-            generations[std::stoull(key)] = value.get<int>();
-        } catch (...) {
+    // 채널 ID 키 → 정수 값 맵을 읽는다. 잘못된 항목은 건너뛴다.
+    auto readMap = [](const nlohmann::json& object, auto& into) {
+        if (!object.is_object()) return;
+        for (const auto& [key, value] : object.items()) {
+            if (!value.is_number_integer()) continue;
+            try {
+                into[std::stoull(key)] = value.get<typename std::decay_t<decltype(into)>::mapped_type>();
+            } catch (...) {
+            }
         }
+    };
+    if (!json.contains("generations")) {  // 이전 형식: 채널 → 세대
+        readMap(json, generations);
+        return;
     }
+    readMap(json["generations"], generations);
+    if (json.contains("lastActivity")) readMap(json["lastActivity"], lastActivity);
+    if (json.contains("threads") && json["threads"].is_array())
+        for (const auto& id : json["threads"])
+            if (id.is_number_unsigned()) threads.push_back(id.get<std::uint64_t>());
 }
 
 void SessionStore::save() const {
-    nlohmann::json json = nlohmann::json::object();
+    nlohmann::json json = {{"generations", nlohmann::json::object()},
+                           {"lastActivity", nlohmann::json::object()},
+                           {"threads", threads}};
     for (const auto& [channel, generation] : generations)
-        json[std::to_string(channel)] = generation;
+        json["generations"][std::to_string(channel)] = generation;
+    for (const auto& [channel, at] : lastActivity)
+        json["lastActivity"][std::to_string(channel)] = at;
     // 임시 파일에 쓰고 교체해 중간에 끊겨도 기존 파일을 지킨다.
     const std::string temporary = path + ".tmp";
     {
