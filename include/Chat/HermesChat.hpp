@@ -39,8 +39,30 @@ std::string buildRunBody(std::string_view input, std::string_view sessionId, std
 struct TopicSplit {
     std::string text;                 ///< 표시를 뺀 답
     std::optional<std::string> title; ///< 새 주제 제목(스레드 이름 한도로 자름)
+    std::optional<int> resume;        ///< `[[이전주제: 번호]]`: 보관된 이전 주제(1부터)로 돌아옴
 };
 TopicSplit extractTopicSplit(std::string_view output);
+
+/// @brief DM에서 주제가 바뀔 때 압축해 보관한 이전 주제
+struct TopicArchive {
+    std::string title;
+    std::string summary;
+    std::string sessionId;  ///< 닫힌 Hermes 세션(기록)
+    std::int64_t at{0};
+};
+
+/// @brief 요약 응답(`제목: ...` 첫 줄 + 요약)을 나눈다. 제목이 없으면 "이전 주제".
+struct TopicSummary {
+    std::string title;
+    std::string summary;
+};
+TopicSummary parseTopicSummary(std::string_view text);
+/// @brief 주제를 보관할 때 이전 세션에 보내는 요약 요청
+std::string topicSummaryPrompt();
+/// @brief 새 세션이 이어받을 맥락: 전환 직전 질문·답과, 복귀한 주제의 요약
+std::string topicSeed(std::string_view question, std::string_view answer, const std::optional<TopicArchive>& resumed);
+/// @brief DM 지시문에 덧붙일 주제 관리 규칙·보관 목록·이어받은 맥락
+std::string dmTopicInstructions(const std::vector<TopicArchive>& topics, std::string_view seed);
 
 /// @brief 채널과 세대 번호로 Hermes session_id를 만든다. `/new`는 세대를 올린다.
 std::string sessionIdFor(std::uint64_t channelId, int generation);
@@ -141,6 +163,15 @@ public:
     void addThread(std::uint64_t threadId);
     bool isThread(std::uint64_t threadId) const;
 
+    /// @brief 이전 주제를 보관한다(최신순, 최대 5개). 세대가 바뀌어도 유지된다.
+    void archiveTopic(std::uint64_t channelId, TopicArchive topic);
+    std::vector<TopicArchive> topics(std::uint64_t channelId) const;
+    /// @brief 보관 목록의 index번째(1부터)를 꺼낸다. 없으면 nullopt.
+    std::optional<TopicArchive> takeTopic(std::uint64_t channelId, int index);
+    /// @brief 현재 세대가 이어받은 맥락. 세대가 바뀌면 지워진다.
+    void setSeed(std::uint64_t channelId, const std::string& seed);
+    std::string seed(std::uint64_t channelId) const;
+
 private:
     void load();
     void save() const;
@@ -150,6 +181,8 @@ private:
     std::unordered_map<std::uint64_t, std::int64_t> lastActivity;  ///< 채널 → 마지막 활동(epoch 초)
     std::vector<std::uint64_t> threads;                             ///< 봇이 연 대화 스레드
     std::unordered_map<std::uint64_t, std::string> tips;            ///< 채널 → 압축 후 최신 session_id
+    std::unordered_map<std::uint64_t, std::vector<TopicArchive>> archives;  ///< 채널 → 보관된 이전 주제
+    std::unordered_map<std::uint64_t, std::string> seeds;           ///< 채널 → 현재 세대가 이어받은 맥락
     mutable std::mutex mutex;
 };
 

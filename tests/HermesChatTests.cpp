@@ -137,6 +137,64 @@ int topicSplitTests() {
     return 0;
 }
 
+int topicArchiveTests() {
+    const auto path = std::filesystem::temp_directory_path() / "hermeschat-topics.json";
+    std::filesystem::remove(path);
+    {
+        hc::SessionStore store(path.string());
+        for (int i = 1; i <= 6; ++i)
+            store.archiveTopic(42, {"t" + std::to_string(i), "s" + std::to_string(i), "sess" + std::to_string(i), i});
+        const auto topics = store.topics(42);
+        if (topics.size() != 5 || topics.front().title != "t6" || topics.back().title != "t2")
+            return fail(160, "archive not newest-first capped at 5");
+        const auto taken = store.takeTopic(42, 2);
+        if (!taken || taken->title != "t5" || taken->summary != "s5" || store.topics(42).size() != 4)
+            return fail(161, "takeTopic");
+        if (store.takeTopic(42, 9) || store.takeTopic(42, 0)) return fail(162, "out-of-range takeTopic");
+        store.setSeed(42, "seed");
+        if (store.seed(42) != "seed") return fail(163, "seed");
+        store.rotate(42);
+        if (!store.seed(42).empty()) return fail(164, "rotate kept seed");
+        if (store.topics(42).size() != 4) return fail(165, "rotate dropped archive");
+        store.setSeed(42, "seed2");
+        store.touch(42, 1000);
+        store.rotateIfIdle(42, 2000, 300);
+        if (!store.seed(42).empty()) return fail(166, "idle rotate kept seed");
+        store.setSeed(42, "seed3");
+    }
+    hc::SessionStore reloaded(path.string());
+    if (reloaded.topics(42).size() != 4 || reloaded.topics(42).front().sessionId != "sess6" ||
+        reloaded.seed(42) != "seed3")
+        return fail(167, "topics/seed not persisted");
+    std::filesystem::remove(path);
+    return 0;
+}
+
+int topicTextTests() {
+    auto r = hc::extractTopicSplit("답\n[[이전주제: 2]]");
+    if (r.text != "답" || !r.resume || *r.resume != 2 || r.title) return fail(170, "resume marker");
+    r = hc::extractTopicSplit("답\n[[이전주제: x]]");
+    if (r.resume || r.text != "답") return fail(171, "bad resume index");
+    auto s = hc::parseTopicSummary("제목: GPU 드라이버\n핵심 요약 내용");
+    if (s.title != "GPU 드라이버" || s.summary != "핵심 요약 내용") return fail(172, "summary with title");
+    s = hc::parseTopicSummary("요약만");
+    if (s.title != "이전 주제" || s.summary != "요약만") return fail(173, "summary without title");
+    auto seed = hc::topicSeed("질문", "답변", std::nullopt);
+    if (!contains(seed, "질문") || !contains(seed, "답변")) return fail(174, "seed Q/A");
+    seed = hc::topicSeed("질문", "답변", hc::TopicArchive{"A주제", "A요약", "sid", 1});
+    if (!contains(seed, "A주제") || !contains(seed, "A요약")) return fail(175, "seed resumed summary");
+    if (hc::topicSeed(std::string(5000, 'q'), std::string(5000, 'a'), std::nullopt).size() > 4000)
+        return fail(176, "seed not clamped");
+    const auto instr = hc::dmTopicInstructions({{"A", "a요약", "s", 1}, {"B", "b요약", "s2", 2}}, "SEED");
+    if (!contains(instr, "[1] A") || !contains(instr, "[2] B") || !contains(instr, "[[이전주제:") ||
+        !contains(instr, "SEED") || !contains(instr, "a요약"))
+        return fail(177, "dm instructions with archive");
+    const auto bare = hc::dmTopicInstructions({}, "");
+    if (contains(bare, "[[이전주제:") || !contains(bare, "[[새주제:")) return fail(178, "dm instructions empty");
+    if (!contains(hc::topicSummaryPrompt(), "제목:")) return fail(179, "summary prompt format");
+    return 0;
+}
+
 int sessionTipTests() {
     const auto path = std::filesystem::temp_directory_path() / "hermeschat-tip.json";
     std::filesystem::remove(path);
@@ -415,7 +473,7 @@ int main() {
     for (int (*test)() : {extractPromptTests, splitMessageTests, composePromptTests, runBodyTests, parseSseTests,
                           progressTests, buttonIdTests, requestTests, streamEventsTests, sessionStoreTests,
                           threadNameTests, idleSessionTests, hermesAliveTests, topicSplitTests,
-                          sessionTipTests}) {
+                          sessionTipTests, topicArchiveTests, topicTextTests}) {
         if (const int r = test(); r != 0) return r;
     }
     return 0;
