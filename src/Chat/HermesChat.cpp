@@ -40,7 +40,8 @@ void pushChunk(std::vector<std::string>& chunks, std::string chunk) {
 
 }  // namespace
 
-std::optional<std::string> extractPrompt(std::string_view content, std::uint64_t botId, bool isDirectMessage) {
+std::optional<std::string> extractPrompt(std::string_view content, std::uint64_t botId, bool isDirectMessage,
+                                         const std::vector<std::uint64_t>&) {
     const std::regex mention("<@!?" + std::to_string(botId) + ">");
     const std::string text(content);
     if (!isDirectMessage && !std::regex_search(text, mention)) return std::nullopt;

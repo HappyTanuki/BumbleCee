@@ -42,6 +42,12 @@ int extractPromptTests() {
     if (!p || *p != "DM 질문") return fail(5, "DM prompt not trimmed");
     // 멘션만 있고 내용이 없으면 빈 질문 → 응답하지 않는다.
     if (extractPrompt("<@715916486123978812>", BOT_ID, false)) return fail(6, "empty prompt was accepted");
+    // 봇 관리형 역할 멘션(같은 이름의 역할)도 봇 호출이다.
+    constexpr std::uint64_t BOT_ROLE = 1300799174593220611ULL;
+    p = extractPrompt("<@&1300799174593220611> 안녕", BOT_ID, false, {BOT_ROLE});
+    if (!p || *p != "안녕") return fail(7, "bot role mention not accepted");
+    // 다른 역할 멘션은 봇 호출이 아니다.
+    if (extractPrompt("<@&999> 안녕", BOT_ID, false, {BOT_ROLE})) return fail(8, "other role mention was accepted");
     return 0;
 }
 
